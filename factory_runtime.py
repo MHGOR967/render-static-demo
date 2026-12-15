@@ -44,6 +44,7 @@ class FactoryController:
         http_request: HttpCall,
         service_id: str | None = None,
         render_request: HttpCall | None = None,
+        saved_render_key: Callable[[], str | None] | None = None,
     ) -> None:
         self.bot_token = bot_token
         self.admin_id = int(admin_id)
@@ -55,6 +56,7 @@ class FactoryController:
         self.http_request = http_request
         self.render_request = render_request or self._render_request
         self.service_id = service_id
+        self.saved_render_key = saved_render_key
         self.sessions: dict[int, dict[str, Any]] = {}
 
     @staticmethod
@@ -134,15 +136,21 @@ class FactoryController:
         """Persist encrypted config; when hosted, keep an encrypted copy in Render env vars."""
         serialized = self._encrypted_record(config)
         render_key = str(config.get("render_key") or "")
-        service_id = self.service_id or os.environ.get("FACTORY_SERVICE_ID") or os.environ.get("RENDER_SERVICE_ID")
-        if service_id and render_key:
-            path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/{CONFIG_ENV}"
+        if not render_key and self.saved_render_key is not None:
             try:
-                status, _ = self.render_request(render_key, "PUT", path, {"value": serialized}, timeout=25)
+                render_key = str(self.saved_render_key() or "")
             except Exception:
-                return False, "تعذر حفظ الإعدادات المشفّرة في Render؛ لم أؤكد الحفظ."
-            if status not in (200, 201):
-                return False, f"رفض Render حفظ الإعدادات المشفّرة (HTTP {status})؛ لم أؤكد الحفظ."
+                render_key = ""
+        service_id = self.service_id or os.environ.get("FACTORY_SERVICE_ID") or os.environ.get("RENDER_SERVICE_ID")
+        if not service_id or not render_key:
+            return False, "تعذر الحفظ الدائم: مفتاح Render المحفوظ أو معرف خدمة Render غير متاح؛ لم أغيّر الإعدادات."
+        path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/{CONFIG_ENV}"
+        try:
+            status, _ = self.render_request(render_key, "PUT", path, {"value": serialized}, timeout=25)
+        except Exception:
+            return False, "تعذر حفظ الإعدادات المشفّرة في Render؛ لم أؤكد الحفظ."
+        if status not in (200, 201):
+            return False, f"رفض Render حفظ الإعدادات المشفّرة (HTTP {status})؛ لم أؤكد الحفظ."
         try:
             self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(self.state_dir, 0o700)
@@ -157,9 +165,7 @@ class FactoryController:
             os.environ[CONFIG_ENV] = serialized
         except Exception:
             return False, "تعذر حفظ الإعدادات المشفّرة على الجهاز."
-        if service_id:
-            return True, "حُفظ القالب والمفتاحان مشفّرة في إعدادات الخدمة."
-        return True, "حُفظ القالب والمفتاحان مشفّرة محليًا؛ يلزم إعداد معرف خدمة Render للحفظ بعد إعادة التشغيل."
+        return True, "حُفظ القالب مشفّرًا في إعدادات خدمة Render الدائمة."
 
     @staticmethod
     def _valid_bot_token(token: str) -> bool:
@@ -410,13 +416,22 @@ class FactoryController:
                 "token_placeholder": str(state["admin"].get("token_placeholder") or ""),
                 "owner_id": owner_id,
             })
+            if not draft.get("render_key") and self.saved_render_key is not None:
+                try:
+                    draft["render_key"] = str(self.saved_render_key() or "")
+                except Exception:
+                    draft["render_key"] = ""
             ok, note = self._persist_settings(draft)
             if not ok:
-                self._send(chat_id, note + " لم أتابع إعداد المفاتيح.")
+                self._send(chat_id, note + " أرسل /admin بعد تجهيز التخزين الدائم.")
                 return
-            state["stage"] = "admin_render_key"
-            self._send(chat_id, "حُفظ القالب مشفّرًا. " + note + "\n"
-                       "أرسل الآن مفتاح Render API؛ سأتحقق منه ثم أحذف رسالتك.")
+            self.sessions.pop(self.admin_id, None)
+            child_note = (
+                "تم الحفاظ على إعدادات GitHub السابقة، ويمكن إنشاء بوتات فرعية."
+                if draft.get("github_token") else
+                "لم تُحفظ بيانات GitHub؛ لم أعتبر إعداد نشر البوتات الفرعية مكتملًا."
+            )
+            self._send(chat_id, "تم حفظ القالب بنجاح.\n" + note + "\n" + child_note)
             return
         if stage in ("admin_render_key", "admin_github_key"):
             if uid != self.admin_id:
@@ -510,6 +525,10 @@ class FactoryController:
         except Exception:
             self.sessions.pop(uid, None)
             self._send(chat_id, "تعذر تجهيز القالب؛ على المسؤول إعادة إعداده عبر /admin.")
+            return
+        if not all(str(config.get(key) or "") for key in ("github_token", "render_key", "render_owner_id")):
+            self.sessions.pop(uid, None)
+            self._send(chat_id, "القالب محفوظ، لكن إعداد نشر البوتات الفرعية غير مكتمل: بيانات GitHub أو Render غير موجودة. لم أطلب إنشاء مستودع أو خدمة.")
             return
         self._send(chat_id, "أتحقق من القالب ثم أنشئ مستودع GitHub عامًا وأرسل بعده طلب خدمة Free إلى Render…")
         try:

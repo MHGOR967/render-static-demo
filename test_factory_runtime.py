@@ -32,7 +32,7 @@ class FactoryRuntimeTests(unittest.TestCase):
             send_message=lambda chat, text, keyboard=None: self.sent.append((chat, text, keyboard)),
             delete_message=lambda chat, mid: True,
             http_request=self.unused_http,
-            service_id=None,
+            service_id="srv-factory",
         )
         self.controller.render_request = self.fake_render  # type: ignore[method-assign]
         self.controller._github_request = self.fake_github  # type: ignore[method-assign]
@@ -114,6 +114,7 @@ class FactoryRuntimeTests(unittest.TestCase):
         })
 
     def test_admin_template_and_credentials_are_saved_encrypted(self) -> None:
+        self.controller.saved_render_key = lambda: RENDER_KEY
         self.controller.handle_message(self.message(ADMIN_ID, "/admin"))
         self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_server")
         self.controller.handle_message(self.message(ADMIN_ID, document={
@@ -125,20 +126,31 @@ class FactoryRuntimeTests(unittest.TestCase):
         }))
         self.controller.handle_message(self.message(ADMIN_ID, "BOT_TOKEN_MARKER"))
         self.controller.handle_message(self.message(ADMIN_ID, str(ADMIN_ID)))
-        self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_render_key")
-        draft = self.controller.load_settings()
-        self.assertIsNotNone(draft)
-        self.assertEqual(draft["server_js"], self.server_js)  # type: ignore[index]
-        self.controller.handle_message(self.message(ADMIN_ID, RENDER_KEY))
-        self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_github_key")
-        self.controller.handle_message(self.message(ADMIN_ID, GITHUB_KEY))
+        self.assertNotIn(ADMIN_ID, self.controller.sessions)
         loaded = self.controller.load_settings()
         self.assertIsNotNone(loaded)
+        self.assertTrue(any(method == "PUT" and path.endswith("/env-vars/FACTORY_CONFIG_RECORD")
+                            for method, path, _ in self.render_calls))
         content = self.controller.config_file.read_text()
-        self.assertNotIn(RENDER_KEY, content)
-        self.assertNotIn(GITHUB_KEY, content)
         self.assertNotIn(self.server_js, content)
         self.assertEqual(loaded["owner_id"], str(ADMIN_ID))  # type: ignore[index]
+        self.assertIn("لم تُحفظ بيانات GitHub", self.sent[-1][1])
+
+    def test_admin_save_fails_without_injected_key_or_local_draft(self) -> None:
+        self.controller.handle_message(self.message(ADMIN_ID, "/admin"))
+        self.controller.handle_message(self.message(ADMIN_ID, document={
+            "file_name": "server.js", "file_id": "server", "file_size": len(self.server_js)
+        }))
+        self.controller.handle_message(self.message(ADMIN_ID, document={
+            "file_name": "package.json", "file_id": "package", "file_size": len(self.package_json)
+        }))
+        self.controller.handle_message(self.message(ADMIN_ID, "BOT_TOKEN_MARKER"))
+        self.controller.handle_message(self.message(ADMIN_ID, str(ADMIN_ID)))
+        self.assertIn(ADMIN_ID, self.controller.sessions)
+        self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_owner_id")
+        self.assertFalse(self.controller.config_file.exists())
+        self.assertFalse(any(method == "PUT" for method, _, _ in self.render_calls))
+        self.assertIn("لم أغيّر الإعدادات", self.sent[-1][1])
 
     def test_only_fixed_admin_can_enter_admin_flow(self) -> None:
         self.controller.handle_message(self.message(CHILD_ID, "/admin"))

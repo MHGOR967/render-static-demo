@@ -900,6 +900,7 @@ factory_controller = FactoryController(
     http_request=request_json,
     render_request=render_request,
     service_id=FACTORY_SERVICE_ID,
+    saved_render_key=load_saved_render_key,
 )
 
 
