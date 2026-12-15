@@ -35,6 +35,7 @@ STATE_DIR = Path(os.environ.get(
     "BOT_STATE_DIR", str(Path.home() / ".local" / "state" / "cue-render-deploy-bot")
 )).expanduser()
 SAVED_KEY_FILE = STATE_DIR / "render-api-key.json"
+HOSTED_KEY_VAR = "RENDER_SAVED_KEY_RECORD"
 
 # Active conversation state is in memory; the validated API key is persisted separately.
 sessions: dict[int, dict[str, Any]] = {}
@@ -337,10 +338,18 @@ def save_render_key(token: str) -> None:
             "salt": base64.b64encode(salt).decode("ascii"),
             "ciphertext": ciphertext.decode("ascii"),
         }
+        serialized_record = json.dumps(record, separators=(",", ":"))
+        service_id = os.environ.get("RENDER_SERVICE_ID", "").strip()
+        if service_id:
+            path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/{HOSTED_KEY_VAR}"
+            status, _ = render_request(token, "PUT", path, {"value": serialized_record})
+            if status != 200:
+                raise SavedKeyError()
+            os.environ[HOSTED_KEY_VAR] = serialized_record
         temp_path = STATE_DIR / (".render-api-key-" + secrets.token_hex(8) + ".tmp")
         fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
-            handle.write(json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n")
+            handle.write(serialized_record.encode("utf-8") + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, SAVED_KEY_FILE)
@@ -356,11 +365,15 @@ def save_render_key(token: str) -> None:
 
 def load_saved_render_key() -> str | None:
     """Load and decrypt the saved key; never expose parse/decryption errors."""
-    if not SAVED_KEY_FILE.exists():
+    hosted_record = os.environ.get(HOSTED_KEY_VAR, "")
+    if not SAVED_KEY_FILE.exists() and not hosted_record:
         return None
     try:
-        os.chmod(SAVED_KEY_FILE, 0o600)
-        record = json.loads(SAVED_KEY_FILE.read_text(encoding="utf-8"))
+        if SAVED_KEY_FILE.exists():
+            os.chmod(SAVED_KEY_FILE, 0o600)
+            record = json.loads(SAVED_KEY_FILE.read_text(encoding="utf-8"))
+        else:
+            record = json.loads(hosted_record)
         if not isinstance(record, dict) or record.get("version") != 1:
             raise ValueError
         salt = base64.b64decode(record["salt"], validate=True)
@@ -373,6 +386,16 @@ def load_saved_render_key() -> str | None:
 def forget_saved_render_key() -> None:
     """Remove the persistent key file, leaving no API key on disk."""
     try:
+        service_id = os.environ.get("RENDER_SERVICE_ID", "").strip()
+        if service_id and os.environ.get(HOSTED_KEY_VAR):
+            token = load_saved_render_key()
+            if not token:
+                raise SavedKeyError()
+            path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/{HOSTED_KEY_VAR}"
+            status, _ = render_request(token, "DELETE", path)
+            if status not in (204, 404):
+                raise SavedKeyError()
+            os.environ.pop(HOSTED_KEY_VAR, None)
         SAVED_KEY_FILE.unlink(missing_ok=True)
     except Exception:
         raise SavedKeyError() from None
