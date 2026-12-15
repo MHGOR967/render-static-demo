@@ -3,10 +3,176 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>صفحة تجريبية</title>
+  <meta name="theme-color" content="#0f1419">
+  <meta name="description" content="الصفحة التعريفية لبوت VidLynx على تيليجرام.">
+  <title>تحميل | VidLynxBot</title>
   <style>
-    *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f172a;color:#f8fafc;font-family:system-ui,sans-serif;padding:24px}.card{width:min(100%,520px);padding:40px;text-align:center;background:#1e293b;border:1px solid #334155;border-radius:20px;box-shadow:0 20px 50px #0004}h1{font-size:2rem;margin:0 0 16px}p{color:#cbd5e1;line-height:1.8;margin:0}.badge{display:inline-block;margin-bottom:18px;color:#a5f3fc;background:#155e75;padding:8px 14px;border-radius:999px;font-size:.9rem}
+    :root{color-scheme:dark;--bg:#0f1419;--panel:#16181c;--line:#2f3336;--muted:#71767b;--text:#e7e9ea;--white:#f7f9f9;--blue:#1d9bf0;--green:#00ba7c}
+    *{box-sizing:border-box}
+    html{scroll-behavior:smooth}
+    body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;line-height:1.65}
+    a{color:inherit;text-decoration:none}
+    .shell{width:min(100%,980px);margin:0 auto;min-height:100vh;display:grid;grid-template-columns:76px minmax(0,640px) minmax(220px,264px);border-inline:1px solid var(--line)}
+    .rail{position:sticky;top:0;height:100vh;padding:20px 14px;border-inline-end:1px solid var(--line);display:flex;flex-direction:column;align-items:center;gap:20px}
+    .mark{width:48px;height:48px;display:grid;place-items:center;border-radius:50%;font-size:26px;font-weight:800;color:var(--white)}
+    .rail-link{width:46px;height:46px;display:grid;place-items:center;border-radius:50%;color:#cfd9de;font-size:21px}
+    .rail-link:hover{background:#1d2329}
+    .rail-bottom{margin-top:auto;color:var(--muted);font-size:12px;text-align:center}
+    main{min-width:0;border-inline-end:1px solid var(--line)}
+    .topbar{height:58px;position:sticky;top:0;z-index:2;background:#0f1419eF;backdrop-filter:blur(12px);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;padding:0 18px}
+    .topbar .x{font-size:22px;font-weight:800;color:var(--white)}
+    .topbar strong{font-size:16px}
+    .cover{height:178px;position:relative;overflow:hidden;background:radial-gradient(ellipse at 78% 20%,#1d9bf055 0,transparent 30%),radial-gradient(ellipse at 15% 110%,#00ba7c44 0,transparent 42%),linear-gradient(120deg,#101a24,#172b3a 55%,#0d1117)}
+    .cover:before,.cover:after{content:"";position:absolute;border:1px solid #ffffff1c;border-radius:50%;width:320px;height:320px;inset:-190px auto auto 8%}
+    .cover:after{width:230px;height:230px;inset:auto 7% -170px auto}
+    .profile{padding:0 20px 18px;border-bottom:1px solid var(--line)}
+    .profile-row{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;margin-top:-42px;position:relative}
+    .avatar{width:92px;height:92px;border:4px solid var(--bg);border-radius:50%;background:linear-gradient(145deg,#17202b,#0c4a6e);display:grid;place-items:center;box-shadow:0 4px 18px #0007}
+    .play{width:0;height:0;border-top:15px solid transparent;border-bottom:15px solid transparent;border-right:0;border-left:24px solid #f7f9f9;margin-inline-start:5px;filter:drop-shadow(0 1px 4px #0008)}
+    .actions{display:flex;gap:9px;padding-bottom:7px}
+    .button{min-height:40px;padding:0 17px;border-radius:999px;border:1px solid #536471;background:transparent;color:var(--white);font:inherit;font-weight:700;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .16s,transform .16s}
+    .button:hover{background:#ffffff12;transform:translateY(-1px)}
+    .button.primary{background:var(--white);border-color:var(--white);color:#0f1419}
+    .button.primary:hover{background:#d7dbdc}
+    .profile h1{font-size:21px;line-height:1.35;margin:12px 0 0;display:flex;align-items:center;gap:8px;color:var(--white)}
+    .bot-badge{border:1px solid #31576c;border-radius:999px;background:#142b38;color:#82d2ff;padding:1px 6px;font-size:9px;letter-spacing:.06em;font-weight:800}
+    .handle{color:var(--muted);font-size:14px;direction:ltr;text-align:right;display:block;width:max-content}
+    .category{display:inline-flex;align-items:center;gap:7px;margin:12px 0 5px;color:#cbd5db;font-size:13px}
+    .dot{width:7px;height:7px;border-radius:50%;background:var(--green)}
+    .bio{margin:5px 0 10px;color:#d8e0e5;font-size:14px}
+    .meta{display:flex;flex-wrap:wrap;gap:14px;color:var(--muted);font-size:13px}
+    .meta a{color:var(--blue)}
+    .tabs{height:54px;display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid var(--line)}
+    .tabs a{display:grid;place-items:center;color:var(--muted);font-size:14px;position:relative}
+    .tabs a.active{color:var(--white);font-weight:700}
+    .tabs a.active:after{content:"";position:absolute;bottom:0;width:60px;height:4px;border-radius:9px;background:var(--blue)}
+    .post{padding:16px 18px 18px;border-bottom:1px solid var(--line);display:grid;grid-template-columns:46px 1fr;gap:11px}
+    .mini-avatar{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(145deg,#17202b,#0c4a6e);color:white;font-size:20px;font-weight:800}
+    .post-head{display:flex;flex-wrap:wrap;gap:5px;align-items:center;font-size:14px}
+    .post-head strong{color:var(--white)}
+    .post-head span{color:var(--muted);direction:ltr}
+    .pin{grid-column:2;color:var(--muted);font-size:12px;margin-bottom:3px}
+    .post-copy{margin:8px 0 13px;font-size:14px;color:#e4e6e7}
+    .post-card{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:linear-gradient(145deg,#111820,#16232d)}
+    .post-card-top{height:112px;display:grid;place-items:center;background:radial-gradient(circle at 50% 60%,#1d9bf044,transparent 48%)}
+    .post-card-top .play{border-top-width:20px;border-bottom-width:20px;border-left-width:31px}
+    .post-card-bottom{padding:12px 15px 15px}
+    .post-card-bottom strong{display:block;color:var(--white);font-size:14px}
+    .post-card-bottom span{font-size:12px;color:var(--muted)}
+    .post-actions{display:flex;justify-content:space-between;max-width:350px;margin-top:13px;color:var(--muted);font-size:13px}
+    .post-actions a:hover{color:var(--blue)}
+    .side{padding:16px 14px}
+    .side-card{background:var(--panel);border:1px solid #202327;border-radius:18px;padding:16px;margin-bottom:14px}
+    .side-card h2{font-size:16px;margin:0 0 10px;color:var(--white)}
+    .side-card p{font-size:13px;color:#aeb8bf;margin:0 0 13px}
+    .wide{width:100%}
+    .status{display:flex;align-items:center;gap:8px;color:#b7c2ca;font-size:13px}
+    .status .dot{width:8px;height:8px}
+    footer{padding:18px;color:var(--muted);font-size:11px;text-align:center}
+    .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#e7e9ea;color:#0f1419;border-radius:999px;padding:10px 16px;font-size:13px;font-weight:700;box-shadow:0 8px 28px #0006;opacity:0;pointer-events:none;transition:opacity .2s}
+    .toast.show{opacity:1}
+    @media(max-width:820px){.shell{grid-template-columns:64px minmax(0,640px)}.side{display:none}.rail{padding-inline:8px}}
+    @media(max-width:520px){.shell{grid-template-columns:52px minmax(0,1fr)}.rail{padding:14px 4px}.rail-link{width:40px;height:40px}.mark{width:40px;height:40px}.cover{height:140px}.profile{padding-inline:14px}.profile-row{margin-top:-36px}.avatar{width:78px;height:78px}.actions{gap:6px}.button{min-height:38px;padding-inline:12px;font-size:13px}.profile h1{font-size:19px}.post{padding-inline:12px;grid-template-columns:38px 1fr;gap:8px}.mini-avatar{width:36px;height:36px}.pin{grid-column:2}.topbar{padding-inline:14px}}
   </style>
 </head>
-<body><main class="card"><span class="badge">موقع تجريبي</span><h1>مرحبًا بك!</h1><p>هذه صفحة ويب تجريبية بسيطة جاهزة للنشر كموقع ثابت على Render.</p></main></body>
+<body>
+  <div class="shell">
+    <nav class="rail" aria-label="التنقل">
+      <a class="mark" href="#top" aria-label="أعلى الصفحة">𝕏</a>
+      <a class="rail-link" href="#top" aria-label="الرئيسية">⌂</a>
+      <a class="rail-link" href="#about" aria-label="حول البوت">ⓘ</a>
+      <a class="rail-link" href="https://t.me/VidLynxBot" target="_blank" rel="noopener noreferrer" aria-label="فتح البوت على تيليجرام">↗</a>
+      <div class="rail-bottom">VidLynx<br>صفحة البوت</div>
+    </nav>
+
+    <main id="top">
+      <header class="topbar"><span class="x" aria-hidden="true">𝕏</span><strong>صفحة البوت</strong></header>
+      <section class="cover" aria-label="غلاف الصفحة"></section>
+      <section class="profile" id="about" aria-labelledby="profile-name">
+        <div class="profile-row">
+          <div class="avatar" aria-hidden="true"><span class="play"></span></div>
+          <div class="actions">
+            <button class="button" type="button" id="copy-link">نسخ رابط البوت</button>
+            <a class="button primary" href="https://t.me/VidLynxBot" target="_blank" rel="noopener noreferrer">فتح على تيليجرام</a>
+          </div>
+        </div>
+        <h1 id="profile-name">تحميل <span class="bot-badge" title="بوت تيليجرام">BOT</span></h1>
+        <span class="handle">@VidLynxBot</span>
+        <div class="category"><span class="dot"></span> بوت تيليجرام</div>
+        <p class="bio">الصفحة التعريفية لـ VidLynxBot. ابدأ المحادثة مع البوت من تيليجرام عبر الرابط الرسمي أدناه.</p>
+        <div class="meta"><span>↗ <a href="https://t.me/VidLynxBot" target="_blank" rel="noopener noreferrer">t.me/VidLynxBot</a></span><span>متاح عبر تيليجرام</span></div>
+      </section>
+
+      <nav class="tabs" aria-label="أقسام الصفحة"><a class="active" href="#post">المنشور المثبّت</a><a href="#about">حول</a></nav>
+      <article class="post" id="post">
+        <div class="mini-avatar" aria-hidden="true">V</div>
+        <div>
+          <div class="pin">مثبّت في صفحة البوت</div>
+          <div class="post-head"><strong>تحميل</strong><span>@VidLynxBot</span></div>
+          <p class="post-copy">مرحبًا بك في صفحة VidLynxBot. افتح المحادثة على تيليجرام للبدء.</p>
+          <a class="post-card" href="https://t.me/VidLynxBot" target="_blank" rel="noopener noreferrer" aria-label="فتح VidLynxBot على تيليجرام">
+            <div class="post-card-top" aria-hidden="true"><span class="play"></span></div>
+            <div class="post-card-bottom"><strong>ابدأ المحادثة مع @VidLynxBot</strong><span>t.me/VidLynxBot</span></div>
+          </a>
+          <div class="post-actions"><a href="https://t.me/VidLynxBot" target="_blank" rel="noopener noreferrer">فتح البوت</a><a href="#about">معلومات الصفحة</a></div>
+        </div>
+      </article>
+      <footer>صفحة ويب تعريفية مستوحاة من تخطيط X/Twitter، مرتبطة ببوت تيليجرام @VidLynxBot.</footer>
+    </main>
+
+    <aside class="side" aria-label="معلومات وروابط">
+      <section class="side-card">
+        <h2>تابع إلى البوت</h2>
+        <p>كل ما تحتاجه للبدء هو فتح محادثة تيليجرام مع الحساب الرسمي للبوت.</p>
+        <a class="button primary wide" href="https://t.me/VidLynxBot" target="_blank" rel="noopener noreferrer">فتح @VidLynxBot</a>
+      </section>
+      <section class="side-card">
+        <h2>حالة الموقع</h2>
+        <p class="status"><span class="dot"></span><span id="health-status">الصفحة تعمل</span></p>
+        <a href="/health" class="meta">عرض فحص الخدمة</a>
+      </section>
+      <section class="side-card">
+        <h2>حول الصفحة</h2>
+        <p>واجهة ويب تعريفية تجمع روابط البوت ومعلوماته في مكان واحد.</p>
+      </section>
+    </aside>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite">تم نسخ الرابط</div>
+  <script>
+    const copyButton = document.getElementById('copy-link');
+    const toast = document.getElementById('toast');
+    let toastTimer;
+    copyButton.addEventListener('click', async () => {
+      const link = 'https://t.me/VidLynxBot';
+      try {
+        await navigator.clipboard.writeText(link);
+      } catch (_) {
+        const input = document.createElement('textarea');
+        input.value = link;
+        input.setAttribute('readonly', '');
+        input.style.position = 'fixed';
+        input.style.opacity = '0';
+        document.body.appendChild(input);
+        input.select();
+        const copied = document.execCommand('copy');
+        input.remove();
+        if (!copied) {
+          window.prompt('انسخ رابط البوت:', link);
+          return;
+        }
+      }
+      toast.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    });
+    fetch('/health', {cache: 'no-store'}).then(r => {
+      if (!r.ok) throw new Error('health');
+      return r.json();
+    }).then(data => {
+      if (data.ok) document.getElementById('health-status').textContent = 'البوت والموقع يعملان';
+    }).catch(() => {
+      document.getElementById('health-status').textContent = 'الموقع متاح؛ يجري تشغيل البوت';
+    });
+  </script>
+</body>
 </html>
