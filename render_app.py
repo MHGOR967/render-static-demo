@@ -14,20 +14,28 @@ import bot
 ROOT = Path(__file__).resolve().parent
 app = Flask(__name__, static_folder=None)
 _bot_thread: threading.Thread | None = None
+_bot_start_lock = threading.Lock()
 _last_health_log = 0.0
 
 
 def _start_bot() -> None:
     global _bot_thread
-    if not bot.BOT_TOKEN:
-        print(f"Bot startup: token_configured=False pid={os.getpid()}", flush=True)
+    if _bot_thread is not None:
         return
-    _bot_thread = threading.Thread(target=bot.main, name="telegram-polling", daemon=True)
-    _bot_thread.start()
-    print(f"Bot startup: token_configured=True pid={os.getpid()}", flush=True)
+    with _bot_start_lock:
+        if _bot_thread is not None:
+            return
+        if not bot.BOT_TOKEN:
+            print(f"Bot startup: token_configured=False pid={os.getpid()}", flush=True)
+            return
+        _bot_thread = threading.Thread(target=bot.main, name="telegram-polling", daemon=True)
+        _bot_thread.start()
+        print(f"Bot startup: token_configured=True pid={os.getpid()}", flush=True)
 
 
-_start_bot()
+@app.before_request
+def _ensure_bot_started() -> None:
+    _start_bot()
 
 
 @app.get("/")
