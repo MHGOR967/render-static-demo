@@ -886,6 +886,31 @@ def handle_message(message: dict[str, Any]) -> None:
         send(chat_id, "استخدم الأزرار الظاهرة أو /cancel. لم تُنفذ أي خدمة جديدة من هذه الرسالة.")
 
 
+from factory_runtime import FactoryController
+
+FACTORY_SERVICE_ID = (os.environ.get("FACTORY_SERVICE_ID") or os.environ.get("RENDER_SERVICE_ID")
+                      or "srv-dcghd549v7es739i7ji0")
+factory_controller = FactoryController(
+    bot_token=BOT_TOKEN,
+    admin_id=ALLOWED_USER_ID,
+    state_dir=STATE_DIR,
+    telegram=tg,
+    send_message=send,
+    delete_message=delete_message,
+    http_request=request_json,
+    render_request=render_request,
+    service_id=FACTORY_SERVICE_ID,
+)
+
+
+def handle_callback(query: dict[str, Any]) -> None:
+    factory_controller.handle_callback(query)
+
+
+def handle_message(message: dict[str, Any]) -> None:
+    factory_controller.handle_message(message)
+
+
 def main() -> None:
     global BOT_READY
     if not BOT_TOKEN:
@@ -902,7 +927,7 @@ def main() -> None:
         raise SystemExit(4)
     BOT_READY = True
     offset: int | None = None
-    print(f"Bot ready: @{username} (restricted to the configured Telegram user ID).", flush=True)
+    print(f"Bot ready: @{username} (admin ID {ALLOWED_USER_ID}; private factory flow enabled).", flush=True)
     while True:
         params: dict[str, Any] = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
@@ -923,8 +948,9 @@ def main() -> None:
                 # Never log update contents, user messages, API keys, tokens, or exceptions.
                 try:
                     chat = (update.get("message") or update.get("callback_query", {}).get("message") or {}).get("chat", {})
-                    if chat.get("id") == ALLOWED_USER_ID:
-                        send(ALLOWED_USER_ID, "حدث خطأ غير متوقع أثناء معالجة الطلب. لم أسجل محتوى الرسالة.")
+                    chat_id = chat.get("id")
+                    if chat_id and chat.get("type") == "private":
+                        send(int(chat_id), "حدث خطأ غير متوقع أثناء معالجة الطلب. لم أسجل محتوى الرسالة أو أي سر.")
                 except Exception:
                     pass
 

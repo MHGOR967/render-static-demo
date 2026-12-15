@@ -33,8 +33,15 @@ def home():
 
 @app.get("/health")
 def health():
-    ready = bool(_bot_thread and _bot_thread.is_alive() and bot.BOT_READY)
-    return jsonify({"ok": ready, "service": "VidLynxBot"}), (200 if ready else 503)
+    thread_alive = bool(_bot_thread and _bot_thread.is_alive())
+    bot_ready = bool(bot.BOT_READY)
+    ready = thread_alive and bot_ready
+    return jsonify({
+        "ok": ready,
+        "service": "VidLynxBot",
+        "bot_thread_alive": thread_alive,
+        "bot_ready": bot_ready,
+    }), (200 if ready else 503)
 
 
 if __name__ == "__main__":
