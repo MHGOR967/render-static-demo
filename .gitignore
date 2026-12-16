@@ -11,3 +11,5 @@ htmlcov/
 *.log
 .local/
 render-api-key.json
+
+.android-tools/

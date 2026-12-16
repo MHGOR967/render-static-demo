@@ -111,6 +111,42 @@ def send(chat_id: int, text: str, keyboard: list[list[dict[str, str]]] | None = 
     return tg("sendMessage", payload)
 
 
+def send_document(chat_id: int, filename: str, content: bytes, caption: str = "") -> Any:
+    if len(content) > 50_000_000:
+        raise NetworkFailure("telegram_document_size")
+    boundary = "----CueAPK" + secrets.token_hex(16)
+    safe_name = Path(filename).name.replace('"', "").replace("\r", "").replace("\n", "")
+    fields = {"chat_id": str(chat_id), "caption": caption}
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.extend([
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode(),
+            value.encode("utf-8"), b"\r\n",
+        ])
+    parts.extend([
+        f"--{boundary}\r\n".encode(),
+        f'Content-Disposition: form-data; name="document"; filename="{safe_name}"\r\n'.encode(),
+        b"Content-Type: application/vnd.android.package-archive\r\n\r\n",
+        content, b"\r\n", f"--{boundary}--\r\n".encode(),
+    ])
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "User-Agent": "Cue-Render-Deploy-Bot/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            result = decode_json(response.read())
+    except Exception:
+        raise NetworkFailure("telegram_document") from None
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise NetworkFailure("telegram_document")
+    return result.get("result")
+
+
 def button(text: str, callback_data: str) -> dict[str, str]:
     return {"text": text, "callback_data": callback_data}
 
@@ -899,6 +935,7 @@ factory_controller = FactoryController(
     state_dir=STATE_DIR,
     telegram=tg,
     send_message=send,
+    send_document=send_document,
     delete_message=delete_message,
     http_request=request_json,
     render_request=render_request,

@@ -14,6 +14,12 @@
 
 اسم خدمة Render يتضمن لاحقة عشوائية تشفيرية طويلة لتقليل احتمال تعارض الاسم. المستودعات الناتجة عامة.
 
+## قالب تطبيق APK
+
+من `/admin` اختر «رفع قالب APK». يجب أن يحتوي التطبيق على `assets/connection.json` وقيمة `host` فيه هي `urlwahm`. بعد نشر الخدمة يستبدل المصنع القيمة برابطها، ثم يوقّع التطبيق ويرسله لمنشئ البوت. الحد الأقصى لتنزيل القالب عبر Telegram Bot API هو 20 MB.
+
+يتطلب التوقيع `APK_SIGNING_KEYSTORE_B64` و`APK_SIGNING_KEYSTORE_PASSWORD` كمتغيرين سريين في Render. يمكن تحديد `APK_SIGNING_KEY_ALIAS` اختياريًا. يثبت `setup_apk_tools.py` أدوات Android وJava أثناء البناء؛ لا ترفع ملف JKS أو كلمة مروره إلى المستودع.
+
 ## إعداد المسؤول
 
 - **ربط Render:** أرسل مفتاح Render API؛ يتحقق البوت منه ويحفظ الإعدادات مشفّرة.
@@ -33,7 +39,7 @@ TELEGRAM_BOT_TOKEN='<توكن البوت عبر متغير بيئة فقط>' PUB
 ## إعداد Render للمصنع
 
 - Runtime: Python
-- Build command: `pip install -r requirements.txt`
+- Build command: `pip install -r requirements.txt && python3 setup_apk_tools.py`
 - Start command: `gunicorn render_app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4`
 - Health check: `/health`
 - `TELEGRAM_BOT_TOKEN` و`PUBLIC_SITE_URL` متغيرا بيئة؛ لا تضع الأسرار في Git.

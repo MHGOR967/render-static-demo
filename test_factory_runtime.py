@@ -1,10 +1,14 @@
 import base64
 import copy
+import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -24,8 +28,21 @@ CHILD_TOKEN = "987654:zyxwvutsrqponmlkjihgfedcbaZYXWVUT"
 class FactoryRuntimeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.previous_config_record = os.environ.pop("FACTORY_CONFIG_RECORD", None)
+        self.previous_apk_env = {
+            name: os.environ.get(name) for name in (
+                "APK_SIGNING_KEYSTORE_B64", "APK_SIGNING_KEYSTORE_PATH",
+                "APK_SIGNING_KEYSTORE_PASSWORD", "APK_SIGNING_KEY_PASSWORD",
+                "APK_SIGNING_KEY_ALIAS", "APK_SIGNING_MIN_SDK_VERSION",
+            )
+        }
+        os.environ["APK_SIGNING_KEYSTORE_B64"] = "ZmFrZS10ZXN0LWtleQ=="
+        os.environ.pop("APK_SIGNING_KEYSTORE_PATH", None)
+        os.environ["APK_SIGNING_KEYSTORE_PASSWORD"] = "test-only-password"
+        os.environ.pop("APK_SIGNING_KEY_PASSWORD", None)
+        os.environ.pop("APK_SIGNING_KEY_ALIAS", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.sent: list[tuple[int, str, Any]] = []
+        self.documents_sent: list[tuple[int, str, bytes, str]] = []
         self.telegram_calls: list[tuple[str, dict[str, Any] | None]] = []
         self.github_calls: list[tuple[str, str, Any]] = []
         self.render_calls: list[tuple[str, str, Any]] = []
@@ -38,6 +55,7 @@ class FactoryRuntimeTests(unittest.TestCase):
         self.github_create_status = 201
         self.fail_upload_status: int | None = None
         self.fail_readme_removal = False
+        self.apk_template = self.make_apk_template(include_signatures=True)
         self.factory_services: list[dict[str, Any]] = [
             {"cursor": "factory-cursor", "service": {"id": "srv-factory", "name": f"vidlynx-{CHILD_ID}-{'a' * 32}"}},
             {"cursor": "other-cursor", "service": {"id": "srv-other", "name": "unrelated-service"}},
@@ -50,6 +68,7 @@ class FactoryRuntimeTests(unittest.TestCase):
             state_dir=Path(self.tmp.name),
             telegram=self.fake_telegram,
             send_message=lambda chat, text, keyboard=None: self.sent.append((chat, text, keyboard)),
+            send_document=self.fake_send_document,
             delete_message=lambda chat, mid: True,
             http_request=self.unused_http,
             service_id="srv-factory",
@@ -57,6 +76,7 @@ class FactoryRuntimeTests(unittest.TestCase):
         self.controller.render_request = self.fake_render  # type: ignore[method-assign]
         self.controller._github_request = self.fake_github  # type: ignore[method-assign]
         self.controller._download_document = self.fake_download  # type: ignore[method-assign]
+        self.controller._sign_apk = lambda data: data  # type: ignore[method-assign]
         self.server_js = (
             "const data = require('./data.json');\n"
             "const token = process.env.TELEGRAM_BOT_TOKEN;\n"
@@ -74,6 +94,24 @@ class FactoryRuntimeTests(unittest.TestCase):
         os.environ.pop("FACTORY_CONFIG_RECORD", None)
         if self.previous_config_record is not None:
             os.environ["FACTORY_CONFIG_RECORD"] = self.previous_config_record
+        for name, value in self.previous_apk_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    @staticmethod
+    def make_apk_template(*, host: str = "urlwahm", include_signatures: bool = False) -> bytes:
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("AndroidManifest.xml", b"synthetic-manifest")
+            archive.writestr("classes.dex", b"dex\nsynthetic")
+            archive.writestr("assets/connection.json", json.dumps({"host": host, "theme": "test"}))
+            if include_signatures:
+                archive.writestr("META-INF/MANIFEST.MF", b"old-signature-manifest")
+                archive.writestr("META-INF/OLD.SF", b"old-signature")
+                archive.writestr("META-INF/OLD.RSA", b"old-certificate")
+        return data.getvalue()
 
     def fake_telegram(self, method: str, data: dict[str, Any] | None = None) -> Any:
         self.telegram_calls.append((method, data))
@@ -85,6 +123,9 @@ class FactoryRuntimeTests(unittest.TestCase):
         raise AssertionError("unmocked HTTP request")
 
     def fake_download(self, file_id: str, max_bytes: int | None = None) -> bytes:
+        if file_id == "apk-template":
+            self.assertEqual(max_bytes, 20_000_000)
+            return self.apk_template
         self.assertIsNone(max_bytes)
         if file_id == "server":
             return self.server_js.encode()
@@ -93,6 +134,9 @@ class FactoryRuntimeTests(unittest.TestCase):
         if file_id == "package":
             return self.package_json.encode()
         raise AssertionError("unexpected file id")
+
+    def fake_send_document(self, chat_id: int, filename: str, content: bytes, caption: str) -> None:
+        self.documents_sent.append((chat_id, filename, content, caption))
 
     def fake_render(self, key: str, method: str, path: str, body: Any = None,
                     timeout: int = 25) -> tuple[int, Any]:
@@ -185,6 +229,14 @@ class FactoryRuntimeTests(unittest.TestCase):
             self.controller.handle_message(self.message(ADMIN_ID, document={
                 "file_name": name, "file_id": file_id, "file_size": len(content)
             }))
+        self.upload_apk_template()
+
+    def upload_apk_template(self) -> None:
+        self.callback(ADMIN_ID, "admin_apk_template")
+        self.controller.handle_message(self.message(ADMIN_ID, document={
+            "file_name": "application-template.apk", "file_id": "apk-template",
+            "file_size": len(self.apk_template),
+        }))
 
     def connect_render(self) -> None:
         self.callback(ADMIN_ID, "admin_render")
@@ -200,6 +252,8 @@ class FactoryRuntimeTests(unittest.TestCase):
             "server_js": self.server_js,
             "data_json": json.dumps(json.loads(self.data_json), ensure_ascii=False, indent=2) + "\n",
             "package_json": json.dumps(json.loads(self.package_json), ensure_ascii=False, indent=2) + "\n",
+            "apk_template_file_id": "apk-template",
+            "apk_template_sha256": hashlib.sha256(self.apk_template).hexdigest(),
             "render_key": RENDER_KEY,
             "render_owner_id": "tea-test",
             "github_token": GITHUB_KEY,
@@ -212,10 +266,10 @@ class FactoryRuntimeTests(unittest.TestCase):
         keyboard = self.sent[-1][2]
         labels = {button["text"] for row in keyboard for button in row}
         self.assertEqual(labels, {
-            "رفع قالب", "ربط Render", "ربط GitHub", "حالة الإعداد", "🗑 حذف خدمات المصنع (—)"
+            "رفع قالب", "رفع قالب APK", "ربط Render", "ربط GitHub", "حالة الإعداد", "🗑 حذف خدمات المصنع (—)"
         })
         self.assertIn("VIDLYNX • FACTORY", self.sent[-1][1])
-        self.assertNotIn("APK", self.sent[-1][1])
+        self.assertIn("قالب APK", self.sent[-1][1])
 
     def test_admin_dashboard_shows_factory_service_count(self) -> None:
         self.install_config()
@@ -250,6 +304,66 @@ class FactoryRuntimeTests(unittest.TestCase):
         self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_menu")
         self.assertFalse(any("أرسل العلامة" in text or "أرسل الكلمة" in text for _, text, _ in self.sent))
         self.assertNotIn(self.server_js, self.controller.config_file.read_text())
+
+    def test_apk_admin_upload_persists_encrypted_file_reference_and_hash(self) -> None:
+        self.connect_render()
+        self.callback(ADMIN_ID, "admin_apk_template")
+        self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_apk")
+        self.controller.handle_message(self.message(ADMIN_ID, document={
+            "file_name": "app.apk", "file_id": "apk-template", "file_size": len(self.apk_template)
+        }))
+        saved = self.controller.load_settings() or {}
+        self.assertEqual(saved["apk_template_file_id"], "apk-template")
+        self.assertEqual(saved["apk_template_sha256"], hashlib.sha256(self.apk_template).hexdigest())
+        self.assertNotIn("apk-template", self.controller.config_file.read_text())
+        self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_menu")
+        self.assertIn("قالب APK", self.sent[-1][1])
+
+    def test_apk_template_patch_changes_host_and_drops_old_signatures(self) -> None:
+        service_url = f"https://vidlynx-{CHILD_ID}-{'b' * 32}.onrender.com"
+        patched = self.controller._patch_apk_template(self.apk_template, service_url)
+        with zipfile.ZipFile(io.BytesIO(patched)) as archive:
+            connection = json.loads(archive.read("assets/connection.json"))
+            self.assertEqual(connection, {"host": service_url, "theme": "test"})
+            self.assertNotIn("META-INF/MANIFEST.MF", archive.namelist())
+            self.assertNotIn("META-INF/OLD.SF", archive.namelist())
+            self.assertNotIn("META-INF/OLD.RSA", archive.namelist())
+
+    def test_apk_template_requires_exact_urlwahm_placeholder(self) -> None:
+        self.apk_template = self.make_apk_template(host="https://old-service.onrender.com")
+        self.callback(ADMIN_ID, "admin_apk_template")
+        self.controller.handle_message(self.message(ADMIN_ID, document={
+            "file_name": "app.apk", "file_id": "apk-template", "file_size": len(self.apk_template)
+        }))
+        self.assertNotIn("apk_template_file_id", self.controller.load_settings() or {})
+        self.assertIn("urlwahm", self.sent[-1][1])
+        self.assertEqual(self.controller.sessions[ADMIN_ID]["stage"], "admin_apk")
+
+    @unittest.skipUnless(shutil.which("keytool") and shutil.which("apksigner") and shutil.which("zipalign"),
+                         "Android signing tools are not installed")
+    def test_synthetic_apk_is_aligned_signed_and_verified_with_test_keystore(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            keystore = Path(directory) / "synthetic-test.jks"
+            generated = subprocess.run([
+                "keytool", "-genkeypair", "-noprompt", "-alias", "synthetic-test",
+                "-keyalg", "RSA", "-keysize", "2048", "-validity", "7",
+                "-dname", "CN=Cue Synthetic APK Test", "-storetype", "JKS",
+                "-keystore", str(keystore), "-storepass", "test-only-password",
+                "-keypass", "test-only-password",
+            ], capture_output=True, text=True, timeout=40)
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            os.environ.pop("APK_SIGNING_KEYSTORE_B64", None)
+            os.environ["APK_SIGNING_KEYSTORE_PATH"] = str(keystore)
+            os.environ["APK_SIGNING_KEYSTORE_PASSWORD"] = "test-only-password"
+            os.environ["APK_SIGNING_KEY_ALIAS"] = "synthetic-test"
+            os.environ["APK_SIGNING_MIN_SDK_VERSION"] = "21"
+            service_url = f"https://vidlynx-{CHILD_ID}-{'c' * 32}.onrender.com"
+            patched = self.controller._patch_apk_template(self.apk_template, service_url)
+            signed = FactoryController._sign_apk(patched)
+            with zipfile.ZipFile(io.BytesIO(signed)) as archive:
+                self.assertEqual(json.loads(archive.read("assets/connection.json"))["host"], service_url)
+                self.assertTrue(any(name.upper().endswith((".SF", ".RSA", ".DSA", ".EC"))
+                                    for name in archive.namelist()))
 
     def test_render_connection_reports_rejected_key(self) -> None:
         self.render_status = 401
@@ -362,7 +476,20 @@ class FactoryRuntimeTests(unittest.TestCase):
         self.assertIn({"key": "OWNER_ID", "value": str(CHILD_ID)}, service_body["envVars"])
         self.assertFalse(self.controller.sessions)
         self.assertIn("تم نشر البوت بنجاح", self.sent[-1][1])
+        self.assertIn("أُرسل إليك تطبيق APK", self.sent[-1][1])
         self.assertNotIn(CHILD_TOKEN, "\n".join(text for _, text, _ in self.sent))
+        self.assertEqual(len(self.documents_sent), 1)
+        recipient, filename, apk_bytes, caption = self.documents_sent[0]
+        self.assertEqual(recipient, CHILD_ID)
+        self.assertEqual(filename, f"vidlynx-app-{CHILD_ID}.apk")
+        self.assertIn("موقّع", caption)
+        with zipfile.ZipFile(io.BytesIO(apk_bytes)) as apk:
+            saved_connection = json.loads(apk.read("assets/connection.json"))
+            self.assertEqual(saved_connection["host"], json.loads(
+                base64.b64decode(data_upload["content"]).decode()
+            )["host"])
+            self.assertNotIn("META-INF/OLD.SF", apk.namelist())
+            self.assertNotIn("META-INF/OLD.RSA", apk.namelist())
 
     def test_each_generated_bot_uses_its_creator_as_owner_id(self) -> None:
         self.install_config()
