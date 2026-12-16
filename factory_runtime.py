@@ -3,21 +3,15 @@
 from __future__ import annotations
 
 import base64
-import hashlib
-import io
 import json
 import os
 import re
 import secrets
-import shutil
 import stat
-import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,25 +24,8 @@ RENDER_API = "https://api.render.com/v1"
 CONFIG_ENV = "FACTORY_CONFIG_RECORD"
 CONFIG_CHUNK_SIZE = 50_000
 CONFIG_CHUNK_MARKER = "split:1:"
-TOKEN_ENV_REFERENCE = "${TELEGRAM_BOT_TOKEN}"
 FACTORY_SERVICE_NAME = re.compile(r"^vidlynx-\d+-[0-9a-f]{32}$")
 APK_TEMPLATE_MAX_BYTES = 20_000_000
-APK_MAX_UNCOMPRESSED_BYTES = 256_000_000
-APK_MAX_ENTRIES = 10_000
-APK_CONNECTION_PATH = "assets/connection.json"
-APK_HOST_PLACEHOLDER = "urlwahm"
-APK_SIGNING_KEYSTORE_B64_ENV = "APK_SIGNING_KEYSTORE_B64"
-APK_SIGNING_KEYSTORE_PATH_ENV = "APK_SIGNING_KEYSTORE_PATH"
-APK_SIGNING_PASSWORD_ENV = "APK_SIGNING_KEYSTORE_PASSWORD"
-APK_SIGNING_KEY_PASSWORD_ENV = "APK_SIGNING_KEY_PASSWORD"
-APK_SIGNING_ALIAS_ENV = "APK_SIGNING_KEY_ALIAS"
-APK_SIGNING_MIN_SDK_ENV = "APK_SIGNING_MIN_SDK_VERSION"
-APK_SIGNER_ENV = "APK_SIGNER"
-APK_ZIPALIGN_ENV = "APK_ZIPALIGN"
-
-TelegramCall = Callable[[str, dict[str, Any] | None], Any]
-SendCall = Callable[[int, str, list[list[dict[str, str]]] | None], Any]
-DocumentCall = Callable[[int, str, bytes, str], Any]
 DeleteCall = Callable[[int, int], bool]
 HttpCall = Callable[..., tuple[int, Any]]
 
@@ -62,7 +39,6 @@ class FactoryController:
         state_dir: Path,
         telegram: TelegramCall,
         send_message: SendCall,
-        send_document: DocumentCall | None = None,
         delete_message: DeleteCall,
         http_request: HttpCall,
         service_id: str | None = None,
@@ -75,7 +51,6 @@ class FactoryController:
         self.config_file = self.state_dir / "factory-settings.enc"
         self.telegram = telegram
         self.send_message = send_message
-        self.send_document = send_document
         self.delete_message = delete_message
         self.http_request = http_request
         self.render_request = render_request or self._render_request
@@ -193,18 +168,6 @@ class FactoryController:
 
     def load_settings(self) -> dict[str, Any] | None:
         record = os.environ.get(CONFIG_ENV, "")
-        if record.startswith(CONFIG_CHUNK_MARKER):
-            try:
-                _, _, revision, count = record.split(":")
-                if not re.fullmatch(r"[0-9a-f]{16}", revision) or not 1 <= int(count) <= 1000:
-                    return None
-                pieces = [os.environ.get(f"FACTORY_CONFIG_PART_{revision}_{index}", "")
-                          for index in range(int(count))]
-                if not all(pieces):
-                    return None
-                record = "".join(pieces)
-            except (TypeError, ValueError):
-                return None
         if not record and self.config_file.exists():
             self.config_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
             record = self.config_file.read_text(encoding="utf-8")
@@ -238,25 +201,9 @@ class FactoryController:
         service_id = self.service_id or os.environ.get("FACTORY_SERVICE_ID") or os.environ.get("RENDER_SERVICE_ID")
         if not service_id or not render_key:
             return False, "تعذر الحفظ الدائم: مفتاح Render المحفوظ أو معرف خدمة Render غير متاح؛ لم أغيّر الإعدادات."
-        env_path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/"
-        old_marker = os.environ.get(CONFIG_ENV, "")
-        new_parts: dict[str, str] = {}
-        new_record = serialized
-        if len(serialized.encode("utf-8")) > CONFIG_CHUNK_SIZE:
-            revision = secrets.token_hex(8)
-            chunks = [serialized[i:i + CONFIG_CHUNK_SIZE]
-                      for i in range(0, len(serialized), CONFIG_CHUNK_SIZE)]
-            if len(chunks) > 1000:
-                return False, "الإعدادات المشفّرة أكبر من حد التخزين المدعوم."
-            new_parts = {f"FACTORY_CONFIG_PART_{revision}_{i}": value
-                         for i, value in enumerate(chunks)}
-            new_record = f"{CONFIG_CHUNK_MARKER}{revision}:{len(chunks)}"
+        path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/{CONFIG_ENV}"
         try:
-            for name, value in new_parts.items():
-                status, _ = self.render_request(render_key, "PUT", env_path + name, {"value": value}, timeout=25)
-                if status not in (200, 201):
-                    return False, f"رفض Render حفظ جزء من الإعدادات (HTTP {status})."
-            status, _ = self.render_request(render_key, "PUT", env_path + CONFIG_ENV, {"value": new_record}, timeout=25)
+            status, _ = self.render_request(render_key, "PUT", path, {"value": serialized}, timeout=25)
         except Exception:
             return False, "تعذر حفظ الإعدادات المشفّرة في Render؛ لم أؤكد الحفظ."
         if status not in (200, 201):
@@ -272,19 +219,9 @@ class FactoryController:
                 os.fsync(handle.fileno())
             os.replace(temp, self.config_file)
             os.chmod(self.config_file, 0o600)
-            os.environ.update(new_parts)
-            os.environ[CONFIG_ENV] = new_record
+            os.environ[CONFIG_ENV] = serialized
         except Exception:
             return False, "تعذر حفظ الإعدادات المشفّرة على الجهاز."
-        match = re.fullmatch(r"split:1:([0-9a-f]{16}):([0-9]+)", old_marker)
-        if match and 1 <= int(match.group(2)) <= 1000:
-            for index in range(int(match.group(2))):
-                name = f"FACTORY_CONFIG_PART_{match.group(1)}_{index}"
-                try:
-                    self.render_request(render_key, "DELETE", env_path + name, timeout=25)
-                    os.environ.pop(name, None)
-                except Exception:
-                    pass
         return True, "حُفظ القالب مشفّرًا في إعدادات خدمة Render الدائمة."
 
     @staticmethod
@@ -329,7 +266,7 @@ class FactoryController:
     def _admin_keyboard(self, service_count: str = "—") -> list[list[dict[str, str]]]:
         return [
             [self.button("رفع قالب", "admin_template"), self.button("ربط Render", "admin_render")],
-            [self.button("رفع قالب APK", "admin_apk_template"), self.button("ربط GitHub", "admin_github")],
+            [self.button("ربط GitHub", "admin_github")],
             [self.button("حالة الإعداد", "admin_status")],
             [self.button(f"🗑 حذف خدمات المصنع ({service_count})", "factory_delete_all")],
         ]
@@ -345,7 +282,7 @@ class FactoryController:
         return (
             bool(source)
             and isinstance(data, dict)
-            and data.get("token") == TOKEN_ENV_REFERENCE
+            and isinstance(data.get("token"), str)
             and all(key in data for key in ("id", "host"))
             and isinstance(package, dict)
             and isinstance(package.get("scripts"), dict)
@@ -356,8 +293,6 @@ class FactoryController:
                          note: str = "") -> None:
         config = self._admin_values(state)
         template = "🟢 جاهز" if self._template_is_ready(config) else "⚪ غير مرفوع"
-        apk_template = "🟢 جاهز" if config.get("apk_template_file_id") and config.get("apk_template_sha256") else "⚪ غير مرفوع"
-        apk_signing = "🟢 مضبوط" if self._apk_signing_configured() else "⚪ غير مضبوط"
         render = "🟢 متصل" if config.get("render_key") and config.get("render_owner_id") else "⚪ غير مربوط"
         github = "🟢 متصل" if config.get("github_token") and config.get("github_login") else "⚪ غير مربوط"
         service_count = "—"
@@ -371,8 +306,6 @@ class FactoryController:
             "│ منظومة متقدمة لتصنيع وإدارة بوتات تيليجرام",
             "├────────────────────────────",
             f"│ القالب          {template}",
-            f"│ قالب APK       {apk_template}",
-            f"│ توقيع APK      {apk_signing}",
             f"│ مساحة Render   {render}",
             f"│ GitHub          {github}",
             f"│ خدمات المصنع   {service_count}",
@@ -502,8 +435,7 @@ class FactoryController:
         draft = state.get("admin", {})
         if isinstance(draft, dict):
             config.update({key: value for key, value in draft.items()
-                           if key in {"server_js", "data_json", "package_json", "apk_template_file_id",
-                                      "apk_template_sha256", "render_key", "render_owner_id",
+                           if key in {"server_js", "data_json", "package_json", "render_key", "render_owner_id",
                                       "github_token", "github_login"}
                            and value not in (None, "", [])})
         config["version"] = 1
@@ -525,9 +457,6 @@ class FactoryController:
             and bool(config.get("render_owner_id"))
             and bool(config.get("github_token"))
             and bool(config.get("github_login"))
-            and bool(config.get("apk_template_file_id"))
-            and bool(config.get("apk_template_sha256"))
-            and FactoryController._apk_signing_configured()
         )
 
     def _download_document(self, file_id: str, max_bytes: int | None = None) -> bytes:
@@ -542,205 +471,6 @@ class FactoryController:
         if max_bytes is not None and len(data) > max_bytes:
             raise ValueError("file too large")
         return data
-
-    @staticmethod
-    def _apk_signing_configured() -> bool:
-        password = os.environ.get(APK_SIGNING_PASSWORD_ENV, "")
-        if not password:
-            return False
-        encoded = os.environ.get(APK_SIGNING_KEYSTORE_B64_ENV, "").strip()
-        if encoded:
-            try:
-                return bool(base64.b64decode(encoded, validate=True))
-            except Exception:
-                return False
-        path = os.environ.get(APK_SIGNING_KEYSTORE_PATH_ENV, "")
-        return bool(path and Path(path).is_file())
-
-    @staticmethod
-    def _apk_tool(env_name: str, command: str) -> str | None:
-        configured = os.environ.get(env_name, "").strip()
-        if configured:
-            return shutil.which(configured) or (configured if Path(configured).is_file() else None)
-        local_tool = Path(__file__).resolve().parent / ".android-tools" / command
-        if local_tool.is_file() and os.access(local_tool, os.X_OK):
-            return str(local_tool)
-        return shutil.which(command)
-
-    @staticmethod
-    def _is_apk_signature_entry(name: str) -> bool:
-        upper = name.upper()
-        if not upper.startswith("META-INF/"):
-            return False
-        leaf = upper[len("META-INF/"):]
-        if not leaf or "/" in leaf:
-            return False
-        return (leaf == "MANIFEST.MF" or leaf.startswith("SIG-")
-                or leaf.endswith((".SF", ".RSA", ".DSA", ".EC")))
-
-    @staticmethod
-    def _patch_apk_template(apk_bytes: bytes, service_url: str) -> bytes:
-        if not apk_bytes or len(apk_bytes) > APK_TEMPLATE_MAX_BYTES:
-            raise ValueError("حجم APK غير مدعوم للتنزيل من Telegram.")
-        parsed_url = urllib.parse.urlsplit(service_url)
-        if (parsed_url.scheme != "https" or not parsed_url.hostname
-                or not parsed_url.hostname.endswith(".onrender.com")
-                or parsed_url.username or parsed_url.password
-                or parsed_url.query or parsed_url.fragment):
-            raise ValueError("رابط خدمة Render غير صالح.")
-        try:
-            source = zipfile.ZipFile(io.BytesIO(apk_bytes), "r")
-        except (zipfile.BadZipFile, OSError, ValueError):
-            raise ValueError("الملف ليس APK/ZIP صالحًا.") from None
-        with source:
-            infos = source.infolist()
-            if not infos or len(infos) > APK_MAX_ENTRIES:
-                raise ValueError("عدد ملفات APK خارج الحد المدعوم.")
-            names = [info.filename for info in infos]
-            if len(names) != len(set(names)):
-                raise ValueError("يحتوي APK على مسارات مكررة.")
-            if "AndroidManifest.xml" not in names:
-                raise ValueError("القالب لا يحتوي AndroidManifest.xml.")
-            if names.count(APK_CONNECTION_PATH) != 1:
-                raise ValueError("أضف assets/connection.json إلى APK.")
-            total_size = sum(max(0, int(info.file_size)) for info in infos)
-            if total_size > APK_MAX_UNCOMPRESSED_BYTES:
-                raise ValueError("محتوى APK بعد الفك يتجاوز الحد الآمن.")
-            info_by_name = {info.filename: info for info in infos}
-            connection_info = info_by_name[APK_CONNECTION_PATH]
-            if connection_info.file_size > 65_536:
-                raise ValueError("assets/connection.json كبير أكثر من اللازم.")
-            try:
-                connection = json.loads(source.read(connection_info).decode("utf-8"))
-            except Exception:
-                raise ValueError("assets/connection.json ليس JSON صالحًا بترميز UTF-8.") from None
-            if not isinstance(connection, dict) or connection.get("host") != APK_HOST_PLACEHOLDER:
-                raise ValueError('يجب أن يحتوي assets/connection.json على {"host":"urlwahm"}.')
-            connection["host"] = service_url
-            replacement = (json.dumps(connection, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            output = io.BytesIO()
-            try:
-                with zipfile.ZipFile(output, "w") as target:
-                    for info in infos:
-                        if FactoryController._is_apk_signature_entry(info.filename):
-                            continue
-                        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                            raise ValueError("صيغة ضغط داخل APK غير مدعومة.")
-                        data = replacement if info.filename == APK_CONNECTION_PATH else source.read(info)
-                        target.writestr(info, data, compress_type=info.compress_type)
-            except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
-                raise ValueError("تعذر تجهيز ملفات APK.") from None
-        return output.getvalue()
-
-    @staticmethod
-    def _sign_apk(apk_bytes: bytes) -> bytes:
-        signer = FactoryController._apk_tool(APK_SIGNER_ENV, "apksigner")
-        zipalign = FactoryController._apk_tool(APK_ZIPALIGN_ENV, "zipalign")
-        password = os.environ.get(APK_SIGNING_PASSWORD_ENV, "")
-        if not signer or not zipalign or not password:
-            raise ValueError("أدوات APK أو إعداد مفتاح التوقيع غير متاحة.")
-        encoded_keystore = os.environ.get(APK_SIGNING_KEYSTORE_B64_ENV, "").strip()
-        keystore_path = os.environ.get(APK_SIGNING_KEYSTORE_PATH_ENV, "").strip()
-        if not encoded_keystore and (not keystore_path or not Path(keystore_path).is_file()):
-            raise ValueError("ملف مفتاح التوقيع غير متاح.")
-        env = os.environ.copy()
-        env.setdefault(APK_SIGNING_KEY_PASSWORD_ENV, password)
-        try:
-            with tempfile.TemporaryDirectory(prefix="vidlynx-apk-") as temporary:
-                root = Path(temporary)
-                key_path = root / "release.jks"
-                if encoded_keystore:
-                    key_bytes = base64.b64decode(encoded_keystore, validate=True)
-                    if not key_bytes or len(key_bytes) > 5_000_000:
-                        raise ValueError("ملف مفتاح التوقيع غير صالح.")
-                    key_path.write_bytes(key_bytes)
-                    key_path.chmod(0o600)
-                else:
-                    shutil.copyfile(keystore_path, key_path)
-                    key_path.chmod(0o600)
-                original = root / "input.apk"
-                aligned = root / "aligned.apk"
-                signed = root / "signed.apk"
-                original.write_bytes(apk_bytes)
-                align_result = subprocess.run(
-                    [zipalign, "-f", "4", str(original), str(aligned)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    timeout=90, check=False,
-                )
-                if align_result.returncode != 0:
-                    raise ValueError("تعذرت محاذاة APK.")
-                command = [signer, "sign", "--ks", str(key_path),
-                           "--ks-pass", f"env:{APK_SIGNING_PASSWORD_ENV}",
-                           "--key-pass", f"env:{APK_SIGNING_KEY_PASSWORD_ENV}"]
-                alias = os.environ.get(APK_SIGNING_ALIAS_ENV, "").strip()
-                if alias:
-                    command.extend(["--ks-key-alias", alias])
-                min_sdk = os.environ.get(APK_SIGNING_MIN_SDK_ENV, "").strip()
-                if min_sdk:
-                    if not min_sdk.isdigit() or not 1 <= int(min_sdk) <= 1000:
-                        raise ValueError("قيمة minSdk لإعداد APK غير صالحة.")
-                    command.extend(["--min-sdk-version", min_sdk])
-                command.extend(["--out", str(signed), str(aligned)])
-                sign_result = subprocess.run(
-                    command, env=env, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    timeout=120, check=False,
-                )
-                if sign_result.returncode != 0 or not signed.is_file():
-                    raise ValueError("فشل توقيع APK بملف التوقيع المضبوط.")
-                verify_result = subprocess.run(
-                    [signer, "verify", "--verbose"]
-                    + (["--min-sdk-version", min_sdk] if min_sdk else [])
-                    + [str(signed)], env=env,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    timeout=60, check=False,
-                )
-                if verify_result.returncode != 0:
-                    raise ValueError("فشل التحقق من توقيع APK الناتج.")
-                result = signed.read_bytes()
-                if len(result) > 50_000_000:
-                    raise ValueError("حجم APK الموقع يتجاوز حد الإرسال عبر Telegram.")
-                return result
-        except subprocess.TimeoutExpired:
-            raise ValueError("انتهت مهلة تجهيز أو توقيع APK.") from None
-        except (OSError, zipfile.BadZipFile):
-            raise ValueError("تعذر قراءة ملف التوقيع أو أدوات Android.") from None
-
-    def _receive_apk_template(self, message: dict[str, Any], state: dict[str, Any]) -> bool:
-        chat_id = int(message["chat"]["id"])
-        doc = message.get("document") or {}
-        filename = Path(str(doc.get("file_name") or "")).name
-        file_id = str(doc.get("file_id") or "")
-        try:
-            announced_size = int(doc.get("file_size") or 0)
-        except (TypeError, ValueError):
-            announced_size = 0
-        if not file_id or not filename.lower().endswith(".apk"):
-            self._send(chat_id, "أرسل ملف تطبيق بامتداد .apk.")
-            return False
-        if announced_size > APK_TEMPLATE_MAX_BYTES:
-            self._send(chat_id, "حجم APK يتجاوز حد التنزيل المتاح عبر Telegram (20 MB).")
-            return False
-        try:
-            apk_bytes = self._download_document(file_id, max_bytes=APK_TEMPLATE_MAX_BYTES)
-            self._patch_apk_template(apk_bytes, "https://vidlynx-template-check.onrender.com")
-        except ValueError as exc:
-            note = str(exc) if str(exc) else "تعذر التحقق من APK."
-            if "file too large" in note.lower():
-                note = "حجم APK يتجاوز حد التنزيل المتاح عبر Telegram (20 MB)."
-            self._send(chat_id, f"رُفض قالب APK: {note}")
-            return False
-        except Exception:
-            self._send(chat_id, "تعذر تنزيل قالب APK من Telegram. أعد رفع الملف.")
-            return False
-        admin = state.setdefault("admin", {})
-        admin["apk_template_file_id"] = file_id
-        admin["apk_template_sha256"] = hashlib.sha256(apk_bytes).hexdigest()
-        state["stage"] = "admin_menu"
-        ok, note = self._persist_admin_settings(state)
-        result = "تم التحقق من APK وحفظ مرجعه مشفّرًا. " if ok else "تم التحقق من APK. "
-        self._admin_dashboard(chat_id, state, result + note)
-        return True
 
     def _receive_template_file(self, message: dict[str, Any], state: dict[str, Any],
                                expected_name: str) -> bool:
@@ -770,9 +500,9 @@ class FactoryController:
             if not isinstance(data, dict) or not all(key in data for key in ("token", "id", "host")):
                 self._send(int(message["chat"]["id"]), "يجب أن يحتوي data.json على الحقول token وid وhost؛ أعد إرساله.")
                 return False
-            if data.get("token") != TOKEN_ENV_REFERENCE:
+            if not isinstance(data.get("token"), str):
                 self._send(int(message["chat"]["id"]),
-                           "يجب أن تكون قيمة token في data.json هي المرجع ${TELEGRAM_BOT_TOKEN} فقط، لا توكنًا حقيقيًا.")
+                           "يجب أن تكون قيمة token في data.json نصًا؛ سيستبدلها المصنع بتوكن المستخدم تلقائيًا.")
                 return False
             if not isinstance(data.get("host"), str) or not data["host"].strip():
                 self._send(int(message["chat"]["id"]), "يجب أن تكون قيمة host نصًا غير فارغ؛ سيستبدلها المصنع برابط Render.")
@@ -817,8 +547,8 @@ class FactoryController:
             return "data.json غير صالح؛ أعد رفعه بصيغة JSON صحيحة."
         if not isinstance(data, dict) or not all(key in data for key in ("token", "id", "host")):
             return "يجب أن يحتوي data.json على الحقول token وid وhost."
-        if data.get("token") != TOKEN_ENV_REFERENCE:
-            return "يجب أن تكون قيمة token في data.json هي المرجع ${TELEGRAM_BOT_TOKEN} فقط؛ لا تضع سرًا في القالب."
+        if not isinstance(data.get("token"), str):
+            return "يجب أن تكون قيمة token في data.json نصًا؛ سيستبدلها المصنع بتوكن المستخدم تلقائيًا."
         if not isinstance(data.get("host"), str) or not data["host"].strip():
             return "يجب أن تكون قيمة host نصًا غير فارغ."
         if not isinstance(data.get("id"), (str, int)) or isinstance(data.get("id"), bool):
@@ -833,7 +563,7 @@ class FactoryController:
             r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b",
         )
         if any(re.search(pattern, source) for pattern in credential_patterns):
-            return "يحتوي أحد ملفات القالب على نمط مفتاح أو توكن حقيقي. احذف الأسرار؛ التوكن يُحفظ في Render فقط."
+            return "يحتوي أحد ملفات القالب على نمط مفتاح أو توكن حقيقي. احذف الأسرار؛ التوكن يُحقن تلقائيًا."
         try:
             package = json.loads(package_json)
         except Exception:
@@ -937,12 +667,6 @@ class FactoryController:
             self._send(chat_id, "استخدم /start ثم اضغط «صناعة بوت». ")
             return
         stage = state.get("stage")
-        if stage == "admin_apk":
-            if uid != self.admin_id:
-                self.sessions.pop(uid, None)
-                return
-            self._receive_apk_template(message, state)
-            return
         if stage in ("admin_server", "admin_data", "admin_package"):
             if uid != self.admin_id:
                 self.sessions.pop(uid, None)
@@ -1033,18 +757,9 @@ class FactoryController:
             state["stage"] = "admin_server"
             self.sessions[uid] = state
             self._send(chat_id,
-                       "ارفع ملفات القالب بالترتيب: server.js ثم data.json ثم package.json. يجب أن يحتوي data.json على token وid وhost، وأن تكون token مرجع ${TELEGRAM_BOT_TOKEN} فقط؛ لا ترسل توكنًا حقيقيًا ضمن الملفات.")
+                       "ارفع ملفات القالب بالترتيب: server.js ثم data.json ثم package.json. يجب أن يحتوي data.json على الحقول token وid وhost، وسيضع المصنع توكن البوت الجديد داخل data.json تلقائيًا؛ لا ترسل توكنًا حقيقيًا ضمن الملفات.")
             return
         if uid == self.admin_id and data == "admin_apk_template":
-            state = state or {"admin": {}}
-            state["admin"] = state.get("admin") if isinstance(state.get("admin"), dict) else {}
-            state["stage"] = "admin_apk"
-            self.sessions[uid] = state
-            self._send(chat_id,
-                       'أرسل قالب APK. يجب أن يحتوي على assets/connection.json بقيمة {"host":"urlwahm"}. '
-                       "سأتحقق منه وأحفظ مرجعه مشفّرًا؛ لا أرفع APK إلى GitHub.")
-            return
-        if uid == self.admin_id and data == "admin_render":
             state = state or {"admin": {}}
             state["admin"] = state.get("admin") if isinstance(state.get("admin"), dict) else {}
             state["stage"] = "admin_render_key"
@@ -1195,7 +910,7 @@ class FactoryController:
         try:
             public_server = self._public_server_source(str(config["server_js"]))
             public_data = json.loads(str(config["data_json"]))
-            public_data["token"] = TOKEN_ENV_REFERENCE
+            public_data["token"] = token
             public_data["id"] = int(uid)
             public_data["host"] = service_url
             public_data_json = json.dumps(public_data, ensure_ascii=False, indent=2) + "\n"
@@ -1207,23 +922,7 @@ class FactoryController:
         if not self._settings_complete(config):
             token = ""
             self.sessions.pop(uid, None)
-            self._send(chat_id, "لم يكتمل إعداد المصنع: ارفع قالب البوت وAPK، اربط Render وGitHub واضبط مفتاح توقيع APK من إعدادات الخدمة.")
-            return
-
-        try:
-            apk_template_bytes = self._download_document(
-                str(config["apk_template_file_id"]), max_bytes=APK_TEMPLATE_MAX_BYTES
-            )
-            expected_sha = str(config.get("apk_template_sha256") or "")
-            if not expected_sha or hashlib.sha256(apk_template_bytes).hexdigest() != expected_sha:
-                raise ValueError("تغيّر ملف قالب APK المحفوظ؛ ارفعه من /admin من جديد.")
-            patched_apk = self._patch_apk_template(apk_template_bytes, service_url)
-            signed_apk = self._sign_apk(patched_apk)
-        except Exception as exc:
-            self.sessions.pop(uid, None)
-            token = ""
-            reason = str(exc) if isinstance(exc, ValueError) and str(exc) else "تعذر تنزيل أو توقيع قالب APK."
-            self._send(chat_id, f"{reason} لم أُنشئ مستودع GitHub أو خدمة Render.")
+            self._send(chat_id, "لم يكتمل إعداد القالب أو ربط GitHub وRender. افتح /admin وتحقق من حالة الإعداد قبل المحاولة.")
             return
 
         progress_id = self._send(
@@ -1291,6 +990,9 @@ class FactoryController:
                                + (f" السبب: {detail}" if detail else " لم أرسل طلب إنشاء خدمة Render."))
                 return
 
+        public_data_json = ""
+        token = ""
+
         try:
             readme_removed, readme_result = self._remove_default_readme(
                 github_key, repo_owner, repo_actual_name, branch
@@ -1300,7 +1002,6 @@ class FactoryController:
         if not readme_removed:
             detail = self._safe_error_detail(readme_result, secrets_to_hide)
             self.sessions.pop(uid, None)
-            token = ""
             self._progress(chat_id, state,
                            f"رُفعت ملفات القالب الثلاثة إلى {repo_url}، لكن تعذّر حذف README الافتراضي. لم أرسل طلب إنشاء خدمة Render."
                            + (f" السبب: {detail}" if detail else ""))
@@ -1315,7 +1016,6 @@ class FactoryController:
             "branch": branch,
             "autoDeployTrigger": "commit",
             "envVars": [
-                {"key": "TELEGRAM_BOT_TOKEN", "value": token},
                 {"key": "OWNER_ID", "value": owner_id},
             ],
             "serviceDetails": {
@@ -1334,12 +1034,10 @@ class FactoryController:
         except Exception:
             self.sessions[uid] = {"stage": "create_unknown"}
             body["envVars"] = []
-            token = ""
             self._progress(chat_id, state, f"أُنشئ المستودع العام {repo_url}، لكن انقطع الاتصال أثناء طلب Render؛ قد تكون الخدمة أُنشئت. تحقّق من Render قبل إعادة المحاولة.")
             return
         finally:
             body["envVars"] = []
-        token = ""
         if status != 201 or not isinstance(response, dict):
             detail = self._safe_error_detail(response, secrets_to_hide)
             self.sessions.pop(uid, None)
@@ -1363,11 +1061,6 @@ class FactoryController:
         details = service.get("serviceDetails") if isinstance(service.get("serviceDetails"), dict) else {}
         service_url = str(details.get("url") or service.get("url") or f"https://{service_name}.onrender.com")
         dashboard_url = str(service.get("dashboardUrl") or "")
-        if service_url != f"https://{service_name}.onrender.com":
-            try:
-                signed_apk = self._sign_apk(self._patch_apk_template(apk_template_bytes, service_url))
-            except Exception:
-                signed_apk = b""
         if not service_id:
             self.sessions[uid] = {"stage": "create_unknown"}
             self._progress(chat_id, state, f"Render رد على إنشاء الخدمة لكن لم يُرجع معرّفًا لتأكيد النشر. المستودع: {repo_url}\nتحقق من لوحة Render قبل أي محاولة أخرى.")
@@ -1398,15 +1091,6 @@ class FactoryController:
                     lines = ["تم نشر البوت بنجاح على Render Free.", f"المستودع العام: {repo_url}", f"رابط الخدمة: {service_url}"]
                     if dashboard_url:
                         lines.append(f"لوحة الخدمة: {dashboard_url}")
-                    if signed_apk and self.send_document is not None:
-                        try:
-                            self.send_document(chat_id, f"vidlynx-app-{uid}.apk", signed_apk,
-                                               "تطبيقك جاهز وموقّع، ورابط الخدمة مضاف إليه.")
-                            lines.append("أُرسل إليك تطبيق APK بعد تعديل assets/connection.json وتوقيعه.")
-                        except Exception:
-                            lines.append("تعذر إرسال APK عبر Telegram؛ خدمة البوت منشورة وتعمل.")
-                    else:
-                        lines.append("خدمة البوت منشورة، لكن لم يتوفر إرسال APK الناتج.")
                     self._progress(chat_id, state, "\n".join(lines))
                     return
                 failed_states = {"failed", "build_failed", "update_failed", "canceled", "build_canceled", "deactivated"}
