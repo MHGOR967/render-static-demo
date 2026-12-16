@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,12 +22,11 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 GITHUB_API = "https://api.github.com"
 RENDER_API = "https://api.render.com/v1"
 CONFIG_ENV = "FACTORY_CONFIG_RECORD"
-MAX_JS_BYTES = 80_000
-MAX_PACKAGE_BYTES = 20_000
-MAX_TELEGRAM_FILE_BYTES = 100_000
+TOKEN_ENV_REFERENCE = "${TELEGRAM_BOT_TOKEN}"
+FACTORY_SERVICE_NAME = re.compile(r"^vidlynx-\d+-[0-9a-f]{32}$")
 
 TelegramCall = Callable[[str, dict[str, Any] | None], Any]
-SendCall = Callable[[int, str, list[list[dict[str, str]]] | None], None]
+SendCall = Callable[[int, str, list[list[dict[str, str]]] | None], Any]
 DeleteCall = Callable[[int, int], bool]
 HttpCall = Callable[..., tuple[int, Any]]
 
@@ -58,13 +58,71 @@ class FactoryController:
         self.service_id = service_id
         self.saved_render_key = saved_render_key
         self.sessions: dict[int, dict[str, Any]] = {}
+        self._callback_message: tuple[int, int] | None = None
 
     @staticmethod
     def button(text: str, data: str) -> dict[str, str]:
         return {"text": text, "callback_data": data}
 
-    def _send(self, chat_id: int, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> None:
-        self.send_message(chat_id, text, keyboard)
+    def _send(self, chat_id: int, text: str,
+              keyboard: list[list[dict[str, str]]] | None = None) -> int | None:
+        callback_message = self._callback_message
+        if callback_message and callback_message[0] == int(chat_id):
+            self._callback_message = None
+            payload = {
+                "chat_id": callback_message[0],
+                "message_id": callback_message[1],
+                "text": text,
+                "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": keyboard or []},
+            }
+            try:
+                self.telegram("editMessageText", payload)
+                return callback_message[1]
+            except Exception as exc:
+                if "message_not_modified" in str(exc).lower() or "message is not modified" in str(exc).lower():
+                    return callback_message[1]
+        result = self.send_message(chat_id, text, keyboard)
+        if isinstance(result, dict):
+            try:
+                message_id = int(result.get("message_id", 0))
+                return message_id if message_id > 0 else None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _progress(self, chat_id: int, state: dict[str, Any], text: str,
+                  keyboard: list[list[dict[str, str]]] | None = None) -> None:
+        message_id = state.get("progress_message_id")
+        try:
+            message_id = int(message_id or 0)
+        except (TypeError, ValueError):
+            message_id = 0
+        if message_id > 0:
+            self._callback_message = (int(chat_id), message_id)
+        updated_id = self._send(chat_id, text, keyboard)
+        if updated_id:
+            state["progress_message_id"] = updated_id
+
+    def _animate_progress(self, chat_id: int, state: dict[str, Any], label: str) -> None:
+        try:
+            message_id = int(state.get("progress_message_id") or 0)
+        except (TypeError, ValueError):
+            message_id = 0
+        if message_id < 1:
+            return
+        for frame in ("◐", "◓", "◑", "◒"):
+            try:
+                self.telegram("editMessageText", {
+                    "chat_id": int(chat_id),
+                    "message_id": message_id,
+                    "text": f"╭━━ ⚡ VIDLYNX • BOT FACTORY ━━╮\n\n{frame} {label}\n\nالمحرّك يعمل على تجهيز طلبك…",
+                    "disable_web_page_preview": True,
+                })
+            except Exception:
+                return
+            if frame != "◒":
+                time.sleep(0.24)
 
     def _render_request(self, token: str, method: str, path: str, body: Any = None,
                         timeout: int = 25) -> tuple[int, Any]:
@@ -186,19 +244,224 @@ class FactoryController:
         return uid, chat_id
 
     def _ask_for_start(self, chat_id: int) -> None:
-        self._send(chat_id, "مرحبًا. اضغط «صناعة بوت» ثم أرسل توكن البوت الذي تريد تشغيله.",
-                   [[self.button("صناعة بوت", "make_bot")]])
+        self._send(chat_id,
+                   "╭━━ ⚡ VIDLYNX • BOT FACTORY ━━╮\n"
+                   "│ منصتك الذكية لتصنيع بوت تيليجرام خاص بك\n"
+                   "╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n"
+                   "ابدأ الإنشاء؛ وسيُعيّن حسابك مالكًا للبوت تلقائيًا.",
+                   [[self.button("⚡ إنشاء بوت جديد", "make_bot")]])
 
     def _start_admin(self, chat_id: int) -> None:
-        self.sessions[self.admin_id] = {"stage": "admin_server", "admin": {}}
-        self._send(
-            chat_id,
-            "إعداد القالب: أرسل ملف server.js أولًا، ثم package.json.\n"
-            "اجعل الكود يقرأ التوكن من process.env.TELEGRAM_BOT_TOKEN ومعرّف المالك من process.env.OWNER_ID. "
-            "سيبقى المستودع عامًا؛ لا تضع أي مفاتيح أو توكنات حقيقية في الملفين. سأضع إحالة متغير البيئة في الكود لا التوكن الحقيقي."
+        previous = self.sessions.get(self.admin_id, {})
+        draft = previous.get("admin", {}) if isinstance(previous, dict) else {}
+        self.sessions[self.admin_id] = {"stage": "admin_menu", "admin": draft if isinstance(draft, dict) else {}}
+        self._admin_dashboard(chat_id, self.sessions[self.admin_id])
+
+    def _admin_values(self, state: dict[str, Any] | None) -> dict[str, Any]:
+        config = dict(self.load_settings() or {})
+        draft = (state or {}).get("admin", {})
+        if isinstance(draft, dict):
+            config.update({key: value for key, value in draft.items() if value not in (None, "", [])})
+        return config
+
+    def _admin_keyboard(self, service_count: str = "—") -> list[list[dict[str, str]]]:
+        return [
+            [self.button("رفع قالب", "admin_template"), self.button("ربط Render", "admin_render")],
+            [self.button("ربط GitHub", "admin_github")],
+            [self.button("حالة الإعداد", "admin_status")],
+            [self.button(f"🗑 حذف خدمات المصنع ({service_count})", "factory_delete_all")],
+        ]
+
+    @staticmethod
+    def _template_is_ready(config: dict[str, Any]) -> bool:
+        source = str(config.get("server_js") or "")
+        try:
+            data = json.loads(str(config.get("data_json") or ""))
+            package = json.loads(str(config.get("package_json") or ""))
+        except Exception:
+            return False
+        return (
+            "process.env.TELEGRAM_BOT_TOKEN" in source
+            and "data.json" in source.lower()
+            and isinstance(data, dict)
+            and data.get("token") == TOKEN_ENV_REFERENCE
+            and all(key in data for key in ("id", "host"))
+            and isinstance(package, dict)
+            and isinstance(package.get("scripts"), dict)
+            and bool(package["scripts"].get("start"))
         )
 
-    def _download_document(self, file_id: str, max_bytes: int) -> bytes:
+    def _admin_dashboard(self, chat_id: int, state: dict[str, Any] | None = None,
+                         note: str = "") -> None:
+        config = self._admin_values(state)
+        template = "🟢 جاهز" if self._template_is_ready(config) else "⚪ غير مرفوع"
+        render = "🟢 متصل" if config.get("render_key") and config.get("render_owner_id") else "⚪ غير مربوط"
+        github = "🟢 متصل" if config.get("github_token") and config.get("github_login") else "⚪ غير مربوط"
+        service_count = "—"
+        if config.get("render_key") and config.get("render_owner_id"):
+            try:
+                service_count = str(len(self._factory_services(config)))
+            except Exception:
+                service_count = "غير متاح"
+        lines = [
+            "╭━━━━━━ ⚡ VIDLYNX • FACTORY ━━━━━━╮",
+            "│ منظومة متقدمة لتصنيع وإدارة بوتات تيليجرام",
+            "├────────────────────────────",
+            f"│ القالب          {template}",
+            f"│ مساحة Render   {render}",
+            f"│ GitHub          {github}",
+            f"│ خدمات المصنع   {service_count}",
+            "╰────────────────────────────",
+            "اختر وحدة العمل المطلوبة من لوحة التحكم:",
+        ]
+        if note:
+            lines.extend(["", note])
+        self._send(chat_id, "\n".join(lines), self._admin_keyboard(service_count))
+
+    def _factory_services(self, config: dict[str, Any]) -> list[dict[str, str]]:
+        """List only services whose names match the factory's exact generated format."""
+        render_key = str(config.get("render_key") or "")
+        owner_id = str(config.get("render_owner_id") or "")
+        if not render_key or not owner_id:
+            raise ValueError("Render workspace is not configured")
+        cursor = ""
+        seen_cursors: set[str] = set()
+        found: dict[str, dict[str, str]] = {}
+        while True:
+            params = [("ownerId", owner_id), ("limit", "100")]
+            if cursor:
+                params.append(("cursor", cursor))
+            path = "/services?" + urllib.parse.urlencode(params)
+            status, payload = self.render_request(render_key, "GET", path, timeout=25)
+            if status != 200 or not isinstance(payload, list):
+                raise ValueError(f"Render service list unavailable (HTTP {status})")
+            if not payload:
+                break
+            for row in payload:
+                if not isinstance(row, dict):
+                    raise ValueError("Render returned an unreadable service entry")
+                service = row.get("service") if isinstance(row.get("service"), dict) else row
+                service_id = str(service.get("id") or "") if isinstance(service, dict) else ""
+                name = str(service.get("name") or "") if isinstance(service, dict) else ""
+                if not service_id or not name:
+                    raise ValueError("Render returned an incomplete service entry")
+                if FACTORY_SERVICE_NAME.fullmatch(name):
+                    found[service_id] = {"id": service_id, "name": name}
+            if len(payload) < 100:
+                break
+            next_cursor = str(payload[-1].get("cursor") or "")
+            if not next_cursor or next_cursor in seen_cursors:
+                raise ValueError("Render pagination cursor is unavailable")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return sorted(found.values(), key=lambda service: (service["name"], service["id"]))
+
+    def _begin_factory_delete(self, chat_id: int, state: dict[str, Any] | None) -> None:
+        current = state if isinstance(state, dict) else {"stage": "admin_menu", "admin": {}}
+        config = self._admin_values(current)
+        try:
+            services = self._factory_services(config)
+        except Exception:
+            current["stage"] = "admin_menu"
+            current.pop("factory_delete_ids", None)
+            self.sessions[self.admin_id] = current
+            self._admin_dashboard(chat_id, current, "تعذر جلب قائمة خدمات المصنع؛ لم يُحذف أي مورد.")
+            return
+        current["stage"] = "factory_delete_confirm"
+        current["factory_delete_ids"] = [service["id"] for service in services]
+        self.sessions[self.admin_id] = current
+        if not services:
+            current["stage"] = "admin_menu"
+            current.pop("factory_delete_ids", None)
+            self._admin_dashboard(chat_id, current, "لا توجد خدمات مطابقة لنمط المصنع لحذفها.")
+            return
+        count = len(services)
+        names = "\n".join(f"• {service['name']}" for service in services[:10])
+        if count > 10:
+            names += f"\n• … و{count - 10} خدمات أخرى"
+        self._send(
+            chat_id,
+            f"⚠️ تأكيد حذف خدمات المصنع\n\nعدد خدمات Render المطابقة: {count}\n{names}\n\n"
+            "سيُحذف فقط ما أنشأه المصنع في مساحة Render المرتبطة. لن تُحذف الخدمات الأخرى أو مستودعات GitHub.\n"
+            "هل تؤكد الحذف؟",
+            [[self.button(f"✅ نعم، احذف {count}", "factory_delete_confirm"),
+              self.button("إلغاء", "factory_delete_cancel")]],
+        )
+
+    def _confirm_factory_delete(self, chat_id: int, state: dict[str, Any]) -> None:
+        snapshot = state.get("factory_delete_ids")
+        if state.get("stage") != "factory_delete_confirm" or not isinstance(snapshot, list):
+            self._admin_dashboard(chat_id, state, "انتهت صلاحية تأكيد الحذف؛ لم يُحذف أي مورد.")
+            return
+        config = self._admin_values(state)
+        try:
+            current_services = self._factory_services(config)
+        except Exception:
+            state["stage"] = "admin_menu"
+            state.pop("factory_delete_ids", None)
+            self._admin_dashboard(chat_id, state, "تعذر إعادة التحقق من الخدمات؛ لم يُحذف أي مورد.")
+            return
+        approved_ids = {str(service_id) for service_id in snapshot}
+        targets = [service for service in current_services if service["id"] in approved_ids]
+        state["stage"] = "factory_deleting"
+        if not targets:
+            state.pop("factory_delete_ids", None)
+            state["stage"] = "admin_menu"
+            self._admin_dashboard(chat_id, state, "لم تعد هناك خدمات مطابقة من القائمة التي أكّدتها؛ لم يُحذف أي مورد.")
+            return
+        self._send(chat_id, f"⏳ جارٍ حذف {len(targets)} من خدمات المصنع…")
+        deleted = 0
+        already_gone = 0
+        failed = 0
+        render_key = str(config.get("render_key") or "")
+        for service in targets:
+            path = "/services/" + urllib.parse.quote(service["id"], safe="")
+            try:
+                status, _ = self.render_request(render_key, "DELETE", path, timeout=25)
+            except Exception:
+                failed += 1
+                continue
+            if status == 204:
+                deleted += 1
+            elif status == 404:
+                already_gone += 1
+            else:
+                failed += 1
+        state.pop("factory_delete_ids", None)
+        state["stage"] = "admin_menu"
+        result = f"اكتمل حذف خدمات المصنع: حُذف {deleted}، وكانت {already_gone} محذوفة مسبقًا، وتعذر حذف {failed}."
+        self._admin_dashboard(chat_id, state, result)
+
+    def _persist_admin_settings(self, state: dict[str, Any]) -> tuple[bool, str]:
+        config = dict(self.load_settings() or {})
+        draft = state.get("admin", {})
+        if isinstance(draft, dict):
+            config.update({key: value for key, value in draft.items()
+                           if key in {"server_js", "data_json", "package_json", "render_key", "render_owner_id",
+                                      "github_token", "github_login"}
+                           and value not in (None, "", [])})
+        config["version"] = 1
+        config.pop("owner_id", None)
+        if not config.get("render_key") and self.saved_render_key is not None:
+            try:
+                config["render_key"] = str(self.saved_render_key() or "")
+            except Exception:
+                config["render_key"] = ""
+        if not config.get("render_key") or not config.get("render_owner_id"):
+            return False, "تم التحقق من الخطوة، لكن يلزم ربط Render أولًا لحفظ الإعدادات مشفّرة."
+        return self._persist_settings(config)
+
+    @staticmethod
+    def _settings_complete(config: dict[str, Any]) -> bool:
+        return (
+            FactoryController._template_is_ready(config)
+            and bool(config.get("render_key"))
+            and bool(config.get("render_owner_id"))
+            and bool(config.get("github_token"))
+            and bool(config.get("github_login"))
+        )
+
+    def _download_document(self, file_id: str, max_bytes: int | None = None) -> bytes:
         info = self.telegram("getFile", {"file_id": file_id})
         file_path = str((info or {}).get("file_path") or "")
         if not file_path or file_path.startswith("/") or ".." in Path(file_path).parts:
@@ -206,8 +469,8 @@ class FactoryController:
         url = f"https://api.telegram.org/file/bot{self.bot_token}/{file_path}"
         request = urllib.request.Request(url, headers={"User-Agent": "VidLynxBot-Factory"})
         with urllib.request.urlopen(request, timeout=30) as response:
-            data = response.read(max_bytes + 1)
-        if len(data) > max_bytes:
+            data = response.read() if max_bytes is None else response.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
             raise ValueError("file too large")
         return data
 
@@ -215,15 +478,11 @@ class FactoryController:
                                expected_name: str) -> bool:
         doc = message.get("document") or {}
         filename = Path(str(doc.get("file_name") or "")).name
-        expected_size = MAX_JS_BYTES if expected_name == "server.js" else MAX_PACKAGE_BYTES
         if filename != expected_name or not doc.get("file_id"):
             self._send(int(message["chat"]["id"]), f"أرسل الملف باسم {expected_name} كما هو.")
             return False
-        if int(doc.get("file_size") or 0) > expected_size:
-            self._send(int(message["chat"]["id"]), f"حجم {expected_name} أكبر من الحد المسموح.")
-            return False
         try:
-            raw = self._download_document(str(doc["file_id"]), expected_size)
+            raw = self._download_document(str(doc["file_id"]))
             text = raw.decode("utf-8")
         except Exception:
             self._send(int(message["chat"]["id"]), f"تعذر قراءة {expected_name}. أعد إرساله بترميز UTF-8.")
@@ -231,28 +490,78 @@ class FactoryController:
         admin = state.setdefault("admin", {})
         if expected_name == "server.js":
             admin["server_js"] = text
+            state["stage"] = "admin_data"
+            self._send(int(message["chat"]["id"]), "وصل server.js. أرسل الآن data.json.")
+            return True
+        if expected_name == "data.json":
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                self._send(int(message["chat"]["id"]), "data.json ليس JSON صالحًا؛ أعد إرساله.")
+                return False
+            if not isinstance(data, dict) or not all(key in data for key in ("token", "id", "host")):
+                self._send(int(message["chat"]["id"]), "يجب أن يحتوي data.json على الحقول token وid وhost؛ أعد إرساله.")
+                return False
+            if data.get("token") != TOKEN_ENV_REFERENCE:
+                self._send(int(message["chat"]["id"]),
+                           "يجب أن تكون قيمة token في data.json هي المرجع ${TELEGRAM_BOT_TOKEN} فقط، لا توكنًا حقيقيًا.")
+                return False
+            if not isinstance(data.get("host"), str) or not data["host"].strip():
+                self._send(int(message["chat"]["id"]), "يجب أن تكون قيمة host نصًا غير فارغ؛ سيستبدلها المصنع برابط Render.")
+                return False
+            if not isinstance(data.get("id"), (str, int)) or isinstance(data.get("id"), bool):
+                self._send(int(message["chat"]["id"]), "يجب أن تكون قيمة id نصًا أو رقمًا؛ سيستبدلها المصنع بمعرّف المنشئ.")
+                return False
+            admin["data_json"] = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
             state["stage"] = "admin_package"
-            self._send(int(message["chat"]["id"]), "وصل server.js. أرسل الآن ملف package.json.")
+            self._send(int(message["chat"]["id"]), "وصل data.json. أرسل الآن package.json.")
             return True
         try:
             package = json.loads(text)
         except json.JSONDecodeError:
             self._send(int(message["chat"]["id"]), "package.json ليس JSON صالحًا؛ أعد إرساله.")
             return False
-        if not isinstance(package, dict) or not isinstance(package.get("scripts"), dict) or not package["scripts"].get("start"):
-            self._send(int(message["chat"]["id"]), "أضف scripts.start إلى package.json كي يتمكن Render من تشغيل البوت، ثم أعد إرساله.")
+        package_text = json.dumps(package, ensure_ascii=False, indent=2) + "\n"
+        error = self._validate_template(
+            str(admin.get("server_js") or ""),
+            str(admin.get("data_json") or ""),
+            package_text,
+        )
+        if error:
+            state["stage"] = "admin_server"
+            self._send(int(message["chat"]["id"]), error + " أعد رفع server.js ثم data.json ثم package.json.")
             return False
-        admin["package_json"] = json.dumps(package, ensure_ascii=False, indent=2) + "\n"
-        state["stage"] = "admin_placeholder"
-        self._send(int(message["chat"]["id"]), "أرسل الكلمة أو العلامة الموجودة في server.js التي كانت مخصصة لموضع توكن البوت.")
+        admin["package_json"] = package_text
+        state["stage"] = "admin_menu"
+        ok, note = self._persist_admin_settings(state)
+        note = ("تم قبول ملفات القالب الثلاثة وحفظها مشفّرة. " if ok
+                else "تم قبول ملفات القالب الثلاثة والتحقق منها. ") + note
+        self._admin_dashboard(int(message["chat"]["id"]), state, note)
         return True
 
-    def _validate_template(self, server_js: str, package_json: str, marker: str) -> str | None:
-        if not marker or len(marker) > 80 or not re.fullmatch(r"[A-Za-z0-9_:-]+", marker):
-            return "استخدم علامة بسيطة من 1 إلى 80 حرفًا إنجليزيًا أو رقمًا أو _ أو : أو - ."
-        if marker not in server_js:
-            return "لم أجد العلامة التي أرسلتها في server.js. أرسل العلامة الموجودة حرفيًا."
-        source = server_js + "\n" + package_json
+    def _validate_template(self, server_js: str, data_json: str,
+                           package_json: str) -> str | None:
+        if "process.env.TELEGRAM_BOT_TOKEN" not in server_js:
+            return "يجب أن يقرأ server.js التوكن من process.env.TELEGRAM_BOT_TOKEN."
+        if "data.json" not in server_js.lower():
+            return "يجب أن يقرأ server.js الإعدادات من data.json."
+        for field in ("token", "id", "host"):
+            field_pattern = rf"(?:\.\s*{field}\b|\[\s*['\"]{field}['\"]\s*\])"
+            if not re.search(field_pattern, server_js):
+                return f"يجب أن يستخدم server.js الحقل {field} من data.json."
+        try:
+            data = json.loads(data_json)
+        except Exception:
+            return "data.json غير صالح؛ أعد رفعه بصيغة JSON صحيحة."
+        if not isinstance(data, dict) or not all(key in data for key in ("token", "id", "host")):
+            return "يجب أن يحتوي data.json على الحقول token وid وhost."
+        if data.get("token") != TOKEN_ENV_REFERENCE:
+            return "يجب أن تكون قيمة token في data.json هي المرجع ${TELEGRAM_BOT_TOKEN} فقط؛ لا تضع سرًا في القالب."
+        if not isinstance(data.get("host"), str) or not data["host"].strip():
+            return "يجب أن تكون قيمة host نصًا غير فارغ."
+        if not isinstance(data.get("id"), (str, int)) or isinstance(data.get("id"), bool):
+            return "يجب أن تكون قيمة id نصًا أو رقمًا."
+        source = server_js + "\n" + data_json + "\n" + package_json
         credential_patterns = (
             r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b",
             r"\bgh[pousr]_[A-Za-z0-9]{25,}\b",
@@ -262,19 +571,19 @@ class FactoryController:
             r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b",
         )
         if any(re.search(pattern, source) for pattern in credential_patterns):
-            return "يحتوي أحد الملفين على نمط مفتاح أو توكن حقيقي. احذف الأسرار من القالب ثم أعد رفع الملفات؛ لن أضعها في مستودع عام."
+            return "يحتوي أحد ملفات القالب على نمط مفتاح أو توكن حقيقي. احذف الأسرار؛ التوكن يُحفظ في Render فقط."
         try:
             package = json.loads(package_json)
         except Exception:
             return "package.json غير صالح. أعد تشغيل /admin وارفع نسخة صحيحة."
-        if not package.get("scripts", {}).get("start"):
-            return "package.json يحتاج scripts.start. أعد تشغيل /admin وارفع نسخة صحيحة."
+        if not isinstance(package, dict) or not isinstance(package.get("scripts"), dict) or not package.get("scripts", {}).get("start"):
+            return "package.json يحتاج scripts.start كي يتمكن Render من تشغيل البوت."
         return None
 
     def _render_owners(self, key: str) -> list[dict[str, Any]]:
         status, data = self.render_request(key, "GET", "/owners?limit=100", timeout=20)
         if status != 200 or not isinstance(data, list):
-            raise ValueError("render key rejected")
+            raise ValueError(f"Render HTTP {status}")
         owners: list[dict[str, Any]] = []
         for row in data:
             owner = row.get("owner", row) if isinstance(row, dict) else {}
@@ -288,7 +597,7 @@ class FactoryController:
         state = self.sessions.get(self.admin_id)
         if state:
             state["stage"] = "admin_github_key"
-        self._send(chat_id, "أرسل مفتاح GitHub الشخصي بصلاحية إنشاء مستودعات عامة وكتابة الملفات. سأتحقق منه ثم أحذف رسالتك.")
+        self._send(chat_id, "أرسل مفتاح GitHub الذي يملك صلاحية إنشاء مستودعات ورفع الملفات. سأتحقق منه وأحذف رسالتك.")
 
     def _admin_key_step(self, message: dict[str, Any], state: dict[str, Any], text: str) -> None:
         chat_id = int(message["chat"]["id"])
@@ -301,18 +610,24 @@ class FactoryController:
                 return
             try:
                 owners = self._render_owners(key)
-            except Exception:
-                self._send(chat_id, "لم أتمكن من التحقق من مفتاح Render أو لم يظهر له workspace. أرسل المفتاح مجددًا.")
+            except Exception as exc:
+                reason = str(exc) if str(exc).startswith("Render HTTP ") else "تعذر الاتصال بـ Render"
+                self._send(chat_id, f"لم يُقبل ربط Render: {reason}. أرسل مفتاحًا صالحًا أو أعد المحاولة.")
                 return
             state["admin"]["render_key"] = key
             state["admin"]["owners"] = owners
             if len(owners) == 1:
                 state["admin"]["render_owner_id"] = owners[0]["id"]
-                self._ask_github_key(chat_id)
+                state["admin"].pop("owners", None)
+                state["stage"] = "admin_menu"
+                ok, note = self._persist_admin_settings(state)
+                result = f"تم قبول مفتاح Render واختيار مساحة «{owners[0]['name']}»."
+                result += " تم حفظ الربط مشفّرًا." if ok else " " + note
+                self._admin_dashboard(chat_id, state, result)
                 return
             state["stage"] = "admin_render_workspace"
             keyboard = [[self.button(owner["name"][:55], f"render_ws:{i}")] for i, owner in enumerate(owners[:20])]
-            self._send(chat_id, "اختر مساحة Render التي ستُنشأ فيها الخدمات:", keyboard)
+            self._send(chat_id, "تم قبول مفتاح Render. اختر مساحة العمل التي ستُنشأ فيها الخدمات:", keyboard)
             return
         if stage == "admin_github_key":
             self.delete_message(chat_id, int(message.get("message_id", 0)))
@@ -325,36 +640,16 @@ class FactoryController:
             except Exception:
                 status, user = 0, {}
             if status != 200 or not isinstance(user, dict) or not user.get("login"):
-                self._send(chat_id, "لم أتمكن من التحقق من مفتاح GitHub. أرسل المفتاح مجددًا.")
+                self._send(chat_id, f"لم يُقبل ربط GitHub (HTTP {status or 'اتصال غير متاح'}). أرسل مفتاحًا صالحًا أو أعد المحاولة.")
                 return
             admin = state.get("admin", {})
-            server_js = str(admin.get("server_js") or "")
-            package_json = str(admin.get("package_json") or "")
-            marker = str(admin.get("token_placeholder") or "")
-            error = self._validate_template(server_js, package_json, marker)
-            if error:
-                self._send(chat_id, error + " أرسل /admin لإعادة الإعداد.")
-                self.sessions.pop(self.admin_id, None)
-                return
-            config = {
-                "version": 1,
-                "server_js": server_js,
-                "package_json": package_json,
-                "token_placeholder": marker,
-                "owner_id": str(admin.get("owner_id") or self.admin_id),
-                "render_key": str(admin.get("render_key") or ""),
-                "render_owner_id": str(admin.get("render_owner_id") or ""),
-                "github_token": key,
-                "github_login": str(user["login"]),
-            }
-            self._send(chat_id, "اكتملت الإعدادات والتحقق من المفاتيح؛ أحفظ الآن القالب والمفاتيح مشفّرة.")
-            ok, note = self._persist_settings(config)
-            self.sessions.pop(self.admin_id, None)
-            if ok:
-                self._send(chat_id, "تم إعداد القالب بنجاح.\n" + note + "\n"
-                           "المستودع لكل بوت سيكون عامًا، لكن التوكن الحقيقي سيُحفظ سرًا في Render فقط.")
-            else:
-                self._send(chat_id, note)
+            admin["github_token"] = key
+            admin["github_login"] = str(user["login"])
+            state["stage"] = "admin_menu"
+            ok, note = self._persist_admin_settings(state)
+            result = f"تم قبول ربط GitHub للحساب @{user['login']}."
+            result += " تم حفظ الربط مشفّرًا." if ok else " " + note
+            self._admin_dashboard(chat_id, state, result)
 
     def handle_message(self, message: dict[str, Any]) -> None:
         uid, chat_id = self._private_chat(message)
@@ -377,67 +672,25 @@ class FactoryController:
             return
         state = self.sessions.get(uid)
         if not state:
-            self._send(chat_id, "استخدم /start ثم اضغط «صناعة بوت».")
+            self._send(chat_id, "استخدم /start ثم اضغط «صناعة بوت». ")
             return
         stage = state.get("stage")
-        if stage in ("admin_server", "admin_package"):
+        if stage in ("admin_server", "admin_data", "admin_package"):
             if uid != self.admin_id:
                 self.sessions.pop(uid, None)
                 return
-            self._receive_template_file(message, state, "server.js" if stage == "admin_server" else "package.json")
-            return
-        if stage == "admin_placeholder":
-            if uid != self.admin_id:
-                self.sessions.pop(uid, None)
-                return
-            marker = text
-            server_js = str(state.get("admin", {}).get("server_js") or "")
-            if not marker or len(marker) > 80 or marker not in server_js:
-                self._send(chat_id, "أرسل العلامة الموجودة حرفيًا داخل server.js.")
-                return
-            state["admin"]["token_placeholder"] = marker
-            state["stage"] = "admin_owner_id"
-            self._send(chat_id, f"أرسل ID المالك الذي سيُمرر لكل بوت. المعتمد لهذا البوت هو {self.admin_id}.")
-            return
-        if stage == "admin_owner_id":
-            if uid != self.admin_id:
-                self.sessions.pop(uid, None)
-                return
-            owner_id = text
-            if not owner_id.isdigit() or owner_id != str(self.admin_id):
-                self._send(chat_id, f"استخدم ID المالك المعتمد {self.admin_id}.")
-                return
-            state["admin"]["owner_id"] = owner_id
-            draft = dict(self.load_settings() or {})
-            draft.update({
-                "version": 1,
-                "server_js": str(state["admin"].get("server_js") or ""),
-                "package_json": str(state["admin"].get("package_json") or ""),
-                "token_placeholder": str(state["admin"].get("token_placeholder") or ""),
-                "owner_id": owner_id,
-            })
-            if not draft.get("render_key") and self.saved_render_key is not None:
-                try:
-                    draft["render_key"] = str(self.saved_render_key() or "")
-                except Exception:
-                    draft["render_key"] = ""
-            ok, note = self._persist_settings(draft)
-            if not ok:
-                self._send(chat_id, note + " أرسل /admin بعد تجهيز التخزين الدائم.")
-                return
-            self.sessions.pop(self.admin_id, None)
-            child_note = (
-                "تم الحفاظ على إعدادات GitHub السابقة، ويمكن إنشاء بوتات فرعية."
-                if draft.get("github_token") else
-                "لم تُحفظ بيانات GitHub؛ لم أعتبر إعداد نشر البوتات الفرعية مكتملًا."
-            )
-            self._send(chat_id, "تم حفظ القالب بنجاح.\n" + note + "\n" + child_note)
+            expected_name = {"admin_server": "server.js", "admin_data": "data.json",
+                             "admin_package": "package.json"}[stage]
+            self._receive_template_file(message, state, expected_name)
             return
         if stage in ("admin_render_key", "admin_github_key"):
             if uid != self.admin_id:
                 self.sessions.pop(uid, None)
                 return
             self._admin_key_step(message, state, text)
+            return
+        if stage == "admin_menu" and uid == self.admin_id:
+            self._admin_dashboard(chat_id, state, "استخدم الأزرار لاختيار الخطوة التالية.")
             return
         if stage == "await_child_token":
             if not text:
@@ -470,6 +723,11 @@ class FactoryController:
         if chat.get("type") != "private" or uid != chat_id:
             return
         try:
+            message_id = int(message.get("message_id", 0))
+        except (TypeError, ValueError):
+            message_id = 0
+        self._callback_message = (chat_id, message_id) if message_id > 0 else None
+        try:
             self.telegram("answerCallbackQuery", {"callback_query_id": query.get("id", "")})
         except Exception:
             pass
@@ -477,32 +735,149 @@ class FactoryController:
         state = self.sessions.get(uid)
         if data == "make_bot":
             config = self.load_settings()
-            if not config:
-                self._send(chat_id, "لم يجهز المسؤول القالب بعد. حاول لاحقًا.")
+            if not config or not self._settings_complete(config):
+                if uid == self.admin_id:
+                    self._start_admin(chat_id)
+                else:
+                    self._send(chat_id, "لم يكتمل إعداد المصنع بعد. على المسؤول رفع القالب وربط Render وGitHub أولًا.")
                 return
             self.sessions[uid] = {"stage": "await_child_token"}
-            self._send(chat_id, "أرسل توكن البوت الذي تريد تشغيله. سأحذف رسالة التوكن بعد استلامها، ولن أضعه في المستودع العام.")
+            self._send(chat_id, "⚡ VIDLYNX FACTORY\n\nأرسل توكن البوت الجديد من BotFather. سأجهز المشروع تلقائيًا، ويصبح حسابك مالك البوت. سأحذف رسالة التوكن بعد استلامها.")
+            return
+        if uid == self.admin_id and data == "factory_delete_all":
+            self._begin_factory_delete(chat_id, state)
+            return
+        if uid == self.admin_id and data == "factory_delete_cancel":
+            if state:
+                state.pop("factory_delete_ids", None)
+                state["stage"] = "admin_menu"
+            self._admin_dashboard(chat_id, state, "أُلغي الحذف؛ لم يُحذف أي مورد.")
+            return
+        if uid == self.admin_id and data == "factory_delete_confirm":
+            if state:
+                self._confirm_factory_delete(chat_id, state)
+            else:
+                self._admin_dashboard(chat_id, None, "انتهت صلاحية تأكيد الحذف؛ لم يُحذف أي مورد.")
+            return
+        if uid == self.admin_id and data == "admin_template":
+            state = state or {"admin": {}}
+            state["admin"] = state.get("admin") if isinstance(state.get("admin"), dict) else {}
+            state["stage"] = "admin_server"
+            self.sessions[uid] = state
+            self._send(chat_id,
+                       "ارفع ملفات القالب بالترتيب: server.js ثم data.json ثم package.json. يجب أن يحتوي data.json على token وid وhost، وأن تكون token مرجع ${TELEGRAM_BOT_TOKEN} فقط؛ لا ترسل توكنًا حقيقيًا ضمن الملفات.")
+            return
+        if uid == self.admin_id and data == "admin_render":
+            state = state or {"admin": {}}
+            state["admin"] = state.get("admin") if isinstance(state.get("admin"), dict) else {}
+            state["stage"] = "admin_render_key"
+            self.sessions[uid] = state
+            self._send(chat_id, "أرسل مفتاح Render API. سأتحقق من صلاحيته وأحذف رسالتك بعد استلامها.")
+            return
+        if uid == self.admin_id and data == "admin_github":
+            state = state or {"admin": {}}
+            state["admin"] = state.get("admin") if isinstance(state.get("admin"), dict) else {}
+            state["stage"] = "admin_github_key"
+            self.sessions[uid] = state
+            self._send(chat_id, "أرسل مفتاح GitHub الذي يسمح بإنشاء مستودع ورفع الملفات. سأتحقق منه وأحذف رسالتك بعد استلامها.")
+            return
+        if uid == self.admin_id and data == "admin_status":
+            if not state:
+                state = {"stage": "admin_menu", "admin": {}}
+                self.sessions[uid] = state
+            self._admin_dashboard(chat_id, state)
             return
         if data.startswith("render_ws:") and uid == self.admin_id and state and state.get("stage") == "admin_render_workspace":
             try:
                 index = int(data.split(":", 1)[1])
                 owner = state["admin"]["owners"][index]
             except Exception:
-                self._send(chat_id, "اختيار مساحة Render غير صالح. أرسل /admin للبدء من جديد.")
+                self._send(chat_id, "اختيار مساحة Render غير صالح. أعد فتح «ربط Render» من /admin.")
                 return
             state["admin"]["render_owner_id"] = owner["id"]
-            self._ask_github_key(chat_id)
+            state["admin"].pop("owners", None)
+            state["stage"] = "admin_menu"
+            ok, note = self._persist_admin_settings(state)
+            result = f"تم قبول ربط Render واختيار مساحة «{owner['name']}»."
+            result += " تم حفظ الربط مشفّرًا." if ok else " " + note
+            self._admin_dashboard(chat_id, state, result)
             return
         self._send(chat_id, "انتهت صلاحية هذا الزر. أرسل /start.")
 
     @staticmethod
-    def _public_server_source(source: str, marker: str) -> str:
-        """Replace a quoted/unquoted token marker with a runtime env reference, never a secret."""
-        if not marker or marker not in source:
-            raise ValueError("template marker missing")
-        quoted = re.compile(r"(['\"`])" + re.escape(marker) + r"\1")
-        source = quoted.sub("process.env.TELEGRAM_BOT_TOKEN", source)
-        return source.replace(marker, "process.env.TELEGRAM_BOT_TOKEN")
+    def _public_server_source(source: str) -> str:
+        """Keep child-bot tokens in Render environment variables, never in GitHub."""
+        if "process.env.TELEGRAM_BOT_TOKEN" not in source:
+            raise ValueError("template must use TELEGRAM_BOT_TOKEN environment variable")
+        if "data.json" not in source.lower():
+            raise ValueError("template must load data.json")
+        return source
+
+    @staticmethod
+    def _safe_error_detail(payload: Any, secrets_to_hide: tuple[str, ...] | list[str] = ()) -> str:
+        parts: list[str] = []
+        if isinstance(payload, dict):
+            for key in ("message", "error", "detail", "description", "failureReason", "errorMessage"):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value.strip())
+            errors = payload.get("errors")
+            if isinstance(errors, list):
+                for item in errors[:4]:
+                    if isinstance(item, dict):
+                        parts.extend(str(value) for value in item.values()
+                                     if isinstance(value, (str, int, float)))
+                    elif isinstance(item, str):
+                        parts.append(item)
+        elif isinstance(payload, str):
+            parts.append(payload)
+        text = "; ".join(dict.fromkeys(parts))
+        for secret in sorted((str(item) for item in secrets_to_hide if item), key=len, reverse=True):
+            text = text.replace(secret, "[مخفي]")
+        patterns = (
+            (r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[توكن مخفي]"),
+            (r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", "[مفتاح مخفي]"),
+            (r"\b(?:rnd|rnd_live|re)_[A-Za-z0-9_-]{12,}\b", "[مفتاح مخفي]"),
+            (r"\bAKIA[0-9A-Z]{16}\b", "[مفتاح مخفي]"),
+            (r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b", "[مفتاح مخفي]"),
+            (r"(?i)(authorization|password|token|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[مخفي]"),
+        )
+        for pattern, replacement in patterns:
+            text = re.sub(pattern, replacement, text)
+        return re.sub(r"\s+", " ", text).strip()[:350]
+
+    def _render_build_logs(self, render_key: str, owner_id: str, service_id: str,
+                           secrets_to_hide: tuple[str, ...]) -> str:
+        query = urllib.parse.urlencode([
+            ("ownerId", owner_id), ("resource", service_id), ("type", "build"), ("limit", "20")
+        ])
+        try:
+            status, payload = self.render_request(
+                render_key, "GET", "/logs?" + query, timeout=20
+            )
+        except Exception:
+            return ""
+        if status != 200:
+            return ""
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            rows = next((payload[key] for key in ("logs", "items", "data")
+                         if isinstance(payload.get(key), list)), [])
+        else:
+            rows = []
+        lines: list[str] = []
+        for row in rows:
+            if isinstance(row, dict):
+                attributes = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+                message = row.get("message") or row.get("text") or row.get("log") or attributes.get("message")
+            else:
+                message = row if isinstance(row, str) else ""
+            if message:
+                safe = self._safe_error_detail(str(message), secrets_to_hide)
+                if safe:
+                    lines.append(safe[:250])
+        return "\n".join(lines[-6:])[-1200:]
 
     def _upload_github_file(self, token: str, owner: str, repo: str, path: str,
                             content: str, branch: str) -> tuple[int, Any]:
@@ -514,36 +889,76 @@ class FactoryController:
             "branch": branch,
         }, timeout=30)
 
+    def _remove_default_readme(self, token: str, owner: str, repo: str,
+                               branch: str) -> tuple[bool, Any]:
+        """Remove GitHub's auto-init README so generated repos contain only the template files."""
+        endpoint = (f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
+                    "/contents/README.md")
+        status, payload = self._github_request(
+            token, "GET", endpoint + "?ref=" + urllib.parse.quote(branch, safe=""), timeout=20
+        )
+        if status == 404:
+            return True, payload
+        if status != 200 or not isinstance(payload, dict) or not payload.get("sha"):
+            return False, payload
+        return_status, result = self._github_request(token, "DELETE", endpoint, {
+            "message": "Remove auto-generated README; keep the three-file bot template",
+            "sha": str(payload["sha"]),
+            "branch": branch,
+        }, timeout=20)
+        return return_status in (200, 201, 204), result
+
     def _create_bot(self, uid: int, chat_id: int, state: dict[str, Any], config: dict[str, Any]) -> None:
         token = str(state.get("child_token") or "")
-        # Keep the token only for this request; it is never included in GitHub content.
         state.pop("child_token", None)
+        github_key = str(config.get("github_token") or "")
+        render_key = str(config.get("render_key") or "")
+        secrets_to_hide = (token, github_key, render_key)
         repo_name = f"vidlynx-bot-{uid}-{secrets.token_hex(3)}"
-        marker = str(config.get("token_placeholder") or "")
+        service_name = f"vidlynx-{uid}-{secrets.token_hex(16)}"
+        service_url = f"https://{service_name}.onrender.com"
         try:
-            public_server = self._public_server_source(str(config["server_js"]), marker)
+            public_server = self._public_server_source(str(config["server_js"]))
+            public_data = json.loads(str(config["data_json"]))
+            public_data["token"] = TOKEN_ENV_REFERENCE
+            public_data["id"] = int(uid)
+            public_data["host"] = service_url
+            public_data_json = json.dumps(public_data, ensure_ascii=False, indent=2) + "\n"
         except Exception:
+            token = ""
             self.sessions.pop(uid, None)
-            self._send(chat_id, "تعذر تجهيز القالب؛ على المسؤول إعادة إعداده عبر /admin.")
+            self._send(chat_id, "تعذر تجهيز القالب: تأكد من ملفات server.js وdata.json وpackage.json المرفوعة عبر /admin.")
             return
-        if not all(str(config.get(key) or "") for key in ("github_token", "render_key", "render_owner_id")):
+        if not self._settings_complete(config):
+            token = ""
             self.sessions.pop(uid, None)
-            self._send(chat_id, "القالب محفوظ، لكن إعداد نشر البوتات الفرعية غير مكتمل: بيانات GitHub أو Render غير موجودة. لم أطلب إنشاء مستودع أو خدمة.")
+            self._send(chat_id, "لم يكتمل إعداد القالب أو ربط GitHub وRender. افتح /admin وتحقق من حالة الإعداد قبل المحاولة.")
             return
-        self._send(chat_id, "أتحقق من القالب ثم أنشئ مستودع GitHub عامًا وأرسل بعده طلب خدمة Free إلى Render…")
+
+        progress_id = self._send(
+            chat_id,
+            "╭━━ ⚡ VIDLYNX • BOT FACTORY ━━╮\n\n◐ بدأ تجهيز بوتك…\n\nالمحرّك يعمل على إعداد بيئة الإنشاء.",
+        )
+        if progress_id:
+            state["progress_message_id"] = progress_id
+        self._animate_progress(chat_id, state, "تحليل القالب وتجهيز بيئة البوت")
         try:
-            status, user = self._github_request(str(config["github_token"]), "GET", "/user", timeout=20)
+            status, user = self._github_request(github_key, "GET", "/user", timeout=20)
         except Exception:
             status, user = 0, {}
         if status != 200 or not isinstance(user, dict) or not user.get("login"):
+            detail = self._safe_error_detail(user, secrets_to_hide)
             self.sessions.pop(uid, None)
-            self._send(chat_id, "تعذر التحقق من اتصال GitHub؛ لم أطلب إنشاء مستودع أو خدمة.")
+            token = ""
+            reason = f" (HTTP {status})" if status else ""
+            self._progress(chat_id, state, "فشل التحقق من GitHub" + reason + (f": {detail}" if detail else "؛ لم يُنشأ مستودع أو خدمة."))
             return
         login = str(user["login"])
+        self._animate_progress(chat_id, state, "إنشاء مستودع مشروعك")
         try:
-            status, repo_data = self._github_request(str(config["github_token"]), "POST", "/user/repos", {
+            status, repo_data = self._github_request(github_key, "POST", "/user/repos", {
                 "name": repo_name,
-                "description": "Bot generated by VidLynxBot factory",
+                "description": "Bot generated from the configured factory template",
                 "private": False,
                 "auto_init": True,
                 "has_issues": False,
@@ -552,33 +967,55 @@ class FactoryController:
             }, timeout=30)
         except Exception:
             self.sessions[uid] = {"stage": "create_unknown"}
-            self._send(chat_id, "انقطع الاتصال أثناء إنشاء المستودع؛ ربما وصل الطلب. لن أعيده تلقائيًا لتجنب مستودع مكرر؛ تحقّق من GitHub قبل المحاولة مجددًا.")
+            token = ""
+            self._progress(chat_id, state, "انقطع الاتصال أثناء إنشاء مستودع GitHub؛ ربما وصل الطلب. تحقّق من GitHub قبل إعادة المحاولة لتجنب التكرار.")
             return
         if status != 201 or not isinstance(repo_data, dict) or not repo_data.get("name"):
+            detail = self._safe_error_detail(repo_data, secrets_to_hide)
             self.sessions.pop(uid, None)
-            self._send(chat_id, f"لم يُنشأ المستودع (HTTP {status}). تحقق من صلاحيات GitHub لإنشاء مستودع عام ورفع محتوى.")
+            token = ""
+            self._progress(chat_id, state, f"لم يُنشأ مستودع GitHub (HTTP {status})." + (f" السبب: {detail}" if detail else " تحقق من صلاحية إنشاء مستودع عام."))
             return
         repo_owner = str((repo_data.get("owner") or {}).get("login") or login)
         repo_actual_name = str(repo_data.get("name") or repo_name)
         repo_url = str(repo_data.get("html_url") or f"https://github.com/{repo_owner}/{repo_actual_name}")
         branch = str(repo_data.get("default_branch") or "main")
+        self._animate_progress(chat_id, state, "رفع ملفات المشروع وتأمين الإعدادات")
+        for path, content in (
+            ("server.js", public_server),
+            ("data.json", public_data_json),
+            ("package.json", str(config["package_json"])),
+        ):
+            try:
+                upload_status, upload_response = self._upload_github_file(
+                    github_key, repo_owner, repo_actual_name, path, content, branch
+                )
+            except Exception:
+                upload_status, upload_response = 0, {}
+            if upload_status not in (200, 201):
+                detail = self._safe_error_detail(upload_response, secrets_to_hide)
+                self.sessions.pop(uid, None)
+                token = ""
+                self._progress(chat_id, state, f"أُنشئ المستودع العام {repo_url}، لكن رفع {path} فشل (HTTP {upload_status})."
+                               + (f" السبب: {detail}" if detail else " لم أرسل طلب إنشاء خدمة Render."))
+                return
+
         try:
-            st1, _ = self._upload_github_file(str(config["github_token"]), repo_owner, repo_actual_name, "server.js", public_server, branch)
-            if st1 not in (200, 201):
-                self.sessions.pop(uid, None)
-                self._send(chat_id, f"أُنشئ المستودع العام {repo_url}، لكن رفع server.js فشل (HTTP {st1}); لم أطلب خدمة Render.")
-                return
-            st2, _ = self._upload_github_file(str(config["github_token"]), repo_owner, repo_actual_name, "package.json", str(config["package_json"]), branch)
-            if st2 not in (200, 201):
-                self.sessions.pop(uid, None)
-                self._send(chat_id, f"أُنشئ المستودع العام {repo_url} ورفع server.js، لكن رفع package.json فشل (HTTP {st2}); لم أطلب خدمة Render.")
-                return
+            readme_removed, readme_result = self._remove_default_readme(
+                github_key, repo_owner, repo_actual_name, branch
+            )
         except Exception:
+            readme_removed, readme_result = False, {}
+        if not readme_removed:
+            detail = self._safe_error_detail(readme_result, secrets_to_hide)
             self.sessions.pop(uid, None)
-            self._send(chat_id, f"أُنشئ المستودع العام {repo_url}، لكن تعذر تأكيد رفع الملفات؛ لم أطلب خدمة Render. تحقّق من GitHub قبل إعادة المحاولة.")
+            token = ""
+            self._progress(chat_id, state,
+                           f"رُفعت ملفات القالب الثلاثة إلى {repo_url}، لكن تعذّر حذف README الافتراضي. لم أرسل طلب إنشاء خدمة Render."
+                           + (f" السبب: {detail}" if detail else ""))
             return
-        owner_id = str(config.get("owner_id") or self.admin_id)
-        service_name = f"vidlynx-{uid}-{secrets.token_hex(3)}"
+
+        owner_id = str(uid)
         body = {
             "type": "web_service",
             "name": service_name,
@@ -600,30 +1037,100 @@ class FactoryController:
                 "buildPlan": "starter",
             },
         }
-        # Drop references as soon as the request is prepared; the token is sent only to Render.
+        self._animate_progress(chat_id, state, "إطلاق خدمة البوت على Render Free")
         try:
-            status, response = self.render_request(str(config["render_key"]), "POST", "/services", body, timeout=40)
+            status, response = self.render_request(render_key, "POST", "/services", body, timeout=40)
         except Exception:
             self.sessions[uid] = {"stage": "create_unknown"}
-            self._send(chat_id, f"أُنشئ المستودع العام {repo_url}، وانقطع الاتصال أثناء طلب Render. قد تكون الخدمة أُنشئت؛ لن أكرر الطلب تلقائيًا. تحقق من Render قبل المحاولة مرة أخرى.")
+            body["envVars"] = []
+            token = ""
+            self._progress(chat_id, state, f"أُنشئ المستودع العام {repo_url}، لكن انقطع الاتصال أثناء طلب Render؛ قد تكون الخدمة أُنشئت. تحقّق من Render قبل إعادة المحاولة.")
             return
         finally:
             body["envVars"] = []
-            token = ""
+        token = ""
         if status != 201 or not isinstance(response, dict):
+            detail = self._safe_error_detail(response, secrets_to_hide)
             self.sessions.pop(uid, None)
             if status == 402:
-                msg = "طلب Render وسيلة دفع؛ أوقفت العملية ولم أطلب ترقية أو دفعة."
+                msg = "رفض Render إنشاء الخدمة لأنه طلب وسيلة دفع؛ لم أجرِ أي دفع أو ترقية."
             else:
-                msg = f"لم ينشئ Render الخدمة (HTTP {status}). المستودع العام جاهز: {repo_url}"
-            self._send(chat_id, msg)
+                msg = f"لم ينشئ Render الخدمة (HTTP {status})."
+            if detail:
+                msg += f" سبب Render: {detail}."
+            msg += f"\nالمستودع العام: {repo_url}"
+            self._progress(chat_id, state, msg)
             return
-        service = response.get("service") if isinstance(response.get("service"), dict) else response
-        details = service.get("serviceDetails") if isinstance(service, dict) else {}
-        service_url = (details or {}).get("url") or service.get("url") or ""
+
+        wrapped = response.get("serviceAndDeploy") if isinstance(response.get("serviceAndDeploy"), dict) else response
+        service = wrapped.get("service") if isinstance(wrapped.get("service"), dict) else response.get("service")
+        if not isinstance(service, dict):
+            service = wrapped if isinstance(wrapped, dict) and wrapped.get("id") else {}
+        service_id = str(service.get("id") or "")
+        deploy = wrapped.get("deploy") if isinstance(wrapped.get("deploy"), dict) else response.get("deploy")
+        deploy_id = str((deploy or {}).get("id") or response.get("deployId") or "")
+        details = service.get("serviceDetails") if isinstance(service.get("serviceDetails"), dict) else {}
+        service_url = str(details.get("url") or service.get("url") or f"https://{service_name}.onrender.com")
+        dashboard_url = str(service.get("dashboardUrl") or "")
+        if not service_id:
+            self.sessions[uid] = {"stage": "create_unknown"}
+            self._progress(chat_id, state, f"Render رد على إنشاء الخدمة لكن لم يُرجع معرّفًا لتأكيد النشر. المستودع: {repo_url}\nتحقق من لوحة Render قبل أي محاولة أخرى.")
+            return
+
+        self._progress(chat_id, state, f"⚡ أُنشئت الخدمة {service_name} بخطة Free.\nجارٍ بناء البوت ونشره…")
+        last_status = ""
+        final_deploy: dict[str, Any] = {}
+        for attempt in range(120):
+            try:
+                dstatus, deploy_rows = self.render_request(
+                    render_key, "GET",
+                    f"/services/{urllib.parse.quote(service_id, safe='')}/deploys?limit=1",
+                    timeout=20,
+                )
+            except Exception:
+                dstatus, deploy_rows = 0, []
+            current_deploy: dict[str, Any] = {}
+            if dstatus == 200 and isinstance(deploy_rows, list) and deploy_rows:
+                row = deploy_rows[0]
+                current_deploy = row.get("deploy") if isinstance(row, dict) and isinstance(row.get("deploy"), dict) else (row if isinstance(row, dict) else {})
+                current = str(current_deploy.get("status") or "").lower()
+                if current:
+                    last_status = current
+                    final_deploy = current_deploy
+                if current == "live":
+                    self.sessions.pop(uid, None)
+                    lines = ["تم نشر البوت بنجاح على Render Free.", f"المستودع العام: {repo_url}", f"رابط الخدمة: {service_url}"]
+                    if dashboard_url:
+                        lines.append(f"لوحة الخدمة: {dashboard_url}")
+                    self._progress(chat_id, state, "\n".join(lines))
+                    return
+                failed_states = {"failed", "build_failed", "update_failed", "canceled", "build_canceled", "deactivated"}
+                if current in failed_states:
+                    detail = self._safe_error_detail(final_deploy, secrets_to_hide)
+                    logs = self._render_build_logs(render_key, str(config["render_owner_id"]), service_id, secrets_to_hide)
+                    self.sessions.pop(uid, None)
+                    lines = [f"فشل نشر البوت على Render؛ الحالة: {current}."]
+                    if detail:
+                        lines.append(f"تفاصيل Render: {detail}")
+                    if logs:
+                        lines.append("آخر رسائل سجل البناء:\n" + logs)
+                    elif not detail:
+                        lines.append("لم يُرجع Render تفاصيل نصية؛ راجع سجل البناء في لوحة الخدمة.")
+                    if dashboard_url:
+                        lines.append(f"لوحة الخدمة: {dashboard_url}")
+                    lines.append(f"المستودع العام: {repo_url}")
+                    self._progress(chat_id, state, "\n".join(lines))
+                    return
+            if attempt and attempt % 12 == 0:
+                self._progress(chat_id, state, f"⏳ ما زال Render يبني الخدمة؛ آخر حالة: {last_status or 'غير متاحة'}.")
+            if attempt < 119:
+                time.sleep(5)
+
         self.sessions.pop(uid, None)
-        lines = ["وصل طلب إنشاء الخدمة بخطة Free.", f"المستودع العام: {repo_url}"]
-        if service_url:
-            lines.append(f"النطاق: {service_url}")
-        lines.append("الحالة: قيد النشر؛ لم أعتبرها جاهزة قبل تحقق Render.")
-        self._send(chat_id, "\n".join(lines))
+        lines = [f"لم يصل النشر إلى حالة نهائية خلال 10 دقائق؛ آخر حالة: {last_status or 'غير متاحة'}.",
+                 f"رابط الخدمة: {service_url}", f"المستودع العام: {repo_url}"]
+        if dashboard_url:
+            lines.append(f"لوحة الخدمة: {dashboard_url}")
+        if deploy_id:
+            lines.append(f"معرّف النشر: {deploy_id}")
+        self._progress(chat_id, state, "\n".join(lines))
