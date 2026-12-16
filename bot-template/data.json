@@ -1,0 +1,5 @@
+{
+  "token": "${TELEGRAM_BOT_TOKEN}",
+  "id": 0,
+  "host": "https://service.onrender.com"
+}
