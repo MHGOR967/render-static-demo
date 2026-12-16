@@ -273,14 +273,14 @@ class FactoryController:
 
     @staticmethod
     def _template_is_ready(config: dict[str, Any]) -> bool:
-        source = str(config.get("server_js") or "")
+        source = str(config.get("server_js") or "").strip()
         try:
             data = json.loads(str(config.get("data_json") or ""))
             package = json.loads(str(config.get("package_json") or ""))
         except Exception:
             return False
         return (
-            "data.json" in source.lower()
+            bool(source)
             and isinstance(data, dict)
             and all(key in data for key in ("token", "id", "host"))
             and isinstance(package, dict)
@@ -538,12 +538,8 @@ class FactoryController:
 
     def _validate_template(self, server_js: str, data_json: str,
                            package_json: str) -> str | None:
-        if "data.json" not in server_js.lower():
-            return "يجب أن يقرأ server.js الإعدادات من data.json."
-        for field in ("token", "id", "host"):
-            field_pattern = rf"(?:\.\s*{field}\b|\[\s*['\"]{field}['\"]\s*\])"
-            if not re.search(field_pattern, server_js):
-                return f"يجب أن يستخدم server.js الحقل {field} من data.json."
+        if not server_js.strip():
+            return "ملف server.js فارغ؛ أعد رفعه."
         try:
             data = json.loads(data_json)
         except Exception:
@@ -801,9 +797,9 @@ class FactoryController:
 
     @staticmethod
     def _public_server_source(source: str) -> str:
-        """Ensure template reads configuration from data.json."""
-        if "data.json" not in source.lower():
-            raise ValueError("template must load data.json")
+        """Return server.js source for template deployment."""
+        if not source.strip():
+            raise ValueError("server.js cannot be empty")
         return source
 
     @staticmethod
