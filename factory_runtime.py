@@ -28,6 +28,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 GITHUB_API = "https://api.github.com"
 RENDER_API = "https://api.render.com/v1"
 CONFIG_ENV = "FACTORY_CONFIG_RECORD"
+CONFIG_CHUNK_SIZE = 50_000
+CONFIG_CHUNK_MARKER = "split:1:"
 TOKEN_ENV_REFERENCE = "${TELEGRAM_BOT_TOKEN}"
 FACTORY_SERVICE_NAME = re.compile(r"^vidlynx-\d+-[0-9a-f]{32}$")
 APK_TEMPLATE_MAX_BYTES = 20_000_000
@@ -191,6 +193,18 @@ class FactoryController:
 
     def load_settings(self) -> dict[str, Any] | None:
         record = os.environ.get(CONFIG_ENV, "")
+        if record.startswith(CONFIG_CHUNK_MARKER):
+            try:
+                _, _, revision, count = record.split(":")
+                if not re.fullmatch(r"[0-9a-f]{16}", revision) or not 1 <= int(count) <= 1000:
+                    return None
+                pieces = [os.environ.get(f"FACTORY_CONFIG_PART_{revision}_{index}", "")
+                          for index in range(int(count))]
+                if not all(pieces):
+                    return None
+                record = "".join(pieces)
+            except (TypeError, ValueError):
+                return None
         if not record and self.config_file.exists():
             self.config_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
             record = self.config_file.read_text(encoding="utf-8")
@@ -224,9 +238,25 @@ class FactoryController:
         service_id = self.service_id or os.environ.get("FACTORY_SERVICE_ID") or os.environ.get("RENDER_SERVICE_ID")
         if not service_id or not render_key:
             return False, "تعذر الحفظ الدائم: مفتاح Render المحفوظ أو معرف خدمة Render غير متاح؛ لم أغيّر الإعدادات."
-        path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/{CONFIG_ENV}"
+        env_path = f"/services/{urllib.parse.quote(service_id, safe='')}/env-vars/"
+        old_marker = os.environ.get(CONFIG_ENV, "")
+        new_parts: dict[str, str] = {}
+        new_record = serialized
+        if len(serialized.encode("utf-8")) > CONFIG_CHUNK_SIZE:
+            revision = secrets.token_hex(8)
+            chunks = [serialized[i:i + CONFIG_CHUNK_SIZE]
+                      for i in range(0, len(serialized), CONFIG_CHUNK_SIZE)]
+            if len(chunks) > 1000:
+                return False, "الإعدادات المشفّرة أكبر من حد التخزين المدعوم."
+            new_parts = {f"FACTORY_CONFIG_PART_{revision}_{i}": value
+                         for i, value in enumerate(chunks)}
+            new_record = f"{CONFIG_CHUNK_MARKER}{revision}:{len(chunks)}"
         try:
-            status, _ = self.render_request(render_key, "PUT", path, {"value": serialized}, timeout=25)
+            for name, value in new_parts.items():
+                status, _ = self.render_request(render_key, "PUT", env_path + name, {"value": value}, timeout=25)
+                if status not in (200, 201):
+                    return False, f"رفض Render حفظ جزء من الإعدادات (HTTP {status})."
+            status, _ = self.render_request(render_key, "PUT", env_path + CONFIG_ENV, {"value": new_record}, timeout=25)
         except Exception:
             return False, "تعذر حفظ الإعدادات المشفّرة في Render؛ لم أؤكد الحفظ."
         if status not in (200, 201):
@@ -242,9 +272,19 @@ class FactoryController:
                 os.fsync(handle.fileno())
             os.replace(temp, self.config_file)
             os.chmod(self.config_file, 0o600)
-            os.environ[CONFIG_ENV] = serialized
+            os.environ.update(new_parts)
+            os.environ[CONFIG_ENV] = new_record
         except Exception:
             return False, "تعذر حفظ الإعدادات المشفّرة على الجهاز."
+        match = re.fullmatch(r"split:1:([0-9a-f]{16}):([0-9]+)", old_marker)
+        if match and 1 <= int(match.group(2)) <= 1000:
+            for index in range(int(match.group(2))):
+                name = f"FACTORY_CONFIG_PART_{match.group(1)}_{index}"
+                try:
+                    self.render_request(render_key, "DELETE", env_path + name, timeout=25)
+                    os.environ.pop(name, None)
+                except Exception:
+                    pass
         return True, "حُفظ القالب مشفّرًا في إعدادات خدمة Render الدائمة."
 
     @staticmethod

@@ -365,6 +365,28 @@ class FactoryRuntimeTests(unittest.TestCase):
                 self.assertTrue(any(name.upper().endswith((".SF", ".RSA", ".DSA", ".EC"))
                                     for name in archive.namelist()))
 
+    def test_large_encrypted_settings_are_split_and_reloadable(self) -> None:
+        original = set(os.environ)
+        config = {"render_key": RENDER_KEY, "server_js": base64.b64encode(os.urandom(110_000)).decode()}
+        try:
+            ok, message = self.controller._persist_settings(config)
+            self.assertTrue(ok, message)
+            marker = os.environ["FACTORY_CONFIG_RECORD"]
+            self.assertTrue(marker.startswith("split:1:"))
+            self.assertEqual(self.controller.load_settings(), config)
+            writes = [(path, body["value"]) for method, path, body in self.render_calls
+                      if method == "PUT" and "/env-vars/FACTORY_CONFIG_PART_" in path]
+            self.assertGreaterEqual(len(writes), 2)
+            self.assertTrue(all(len(value.encode()) <= 50_000 for _, value in writes))
+            self.assertLess(self.render_calls.index(next(call for call in self.render_calls
+                if call[0] == "PUT" and "/env-vars/FACTORY_CONFIG_PART_" in call[1])),
+                self.render_calls.index(next(call for call in self.render_calls
+                if call[0] == "PUT" and call[1].endswith("/FACTORY_CONFIG_RECORD"))))
+        finally:
+            for name in set(os.environ) - original:
+                if name.startswith("FACTORY_CONFIG_PART_"):
+                    os.environ.pop(name, None)
+
     def test_render_connection_reports_rejected_key(self) -> None:
         self.render_status = 401
         self.callback(ADMIN_ID, "admin_render")
