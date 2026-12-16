@@ -97,15 +97,18 @@ def tg(method: str, data: dict[str, Any] | None = None) -> Any:
     except Exception:
         raise NetworkFailure("telegram") from None
     if not isinstance(result, dict) or not result.get("ok"):
+        description = str(result.get("description") or "").lower() if isinstance(result, dict) else ""
+        if int(result.get("error_code") or 0) == 400 and "message is not modified" in description:
+            raise NetworkFailure("message_not_modified")
         raise NetworkFailure("telegram_api")
     return result.get("result")
 
 
-def send(chat_id: int, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> None:
+def send(chat_id: int, text: str, keyboard: list[list[dict[str, str]]] | None = None) -> Any:
     payload: dict[str, Any] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
     if keyboard:
         payload["reply_markup"] = {"inline_keyboard": keyboard}
-    tg("sendMessage", payload)
+    return tg("sendMessage", payload)
 
 
 def button(text: str, callback_data: str) -> dict[str, str]:
