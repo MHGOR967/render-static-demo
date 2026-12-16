@@ -22,7 +22,6 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 GITHUB_API = "https://api.github.com"
 RENDER_API = "https://api.render.com/v1"
 CONFIG_ENV = "FACTORY_CONFIG_RECORD"
-TOKEN_ENV_REFERENCE = "${TELEGRAM_BOT_TOKEN}"
 FACTORY_SERVICE_NAME = re.compile(r"^vidlynx-\d+-[0-9a-f]{32}$")
 
 TelegramCall = Callable[[str, dict[str, Any] | None], Any]
@@ -281,11 +280,9 @@ class FactoryController:
         except Exception:
             return False
         return (
-            "process.env.TELEGRAM_BOT_TOKEN" in source
-            and "data.json" in source.lower()
+            "data.json" in source.lower()
             and isinstance(data, dict)
-            and data.get("token") == TOKEN_ENV_REFERENCE
-            and all(key in data for key in ("id", "host"))
+            and all(key in data for key in ("token", "id", "host"))
             and isinstance(package, dict)
             and isinstance(package.get("scripts"), dict)
             and bool(package["scripts"].get("start"))
@@ -502,9 +499,9 @@ class FactoryController:
             if not isinstance(data, dict) or not all(key in data for key in ("token", "id", "host")):
                 self._send(int(message["chat"]["id"]), "يجب أن يحتوي data.json على الحقول token وid وhost؛ أعد إرساله.")
                 return False
-            if data.get("token") != TOKEN_ENV_REFERENCE:
+            if not isinstance(data.get("token"), str):
                 self._send(int(message["chat"]["id"]),
-                           "يجب أن تكون قيمة token في data.json هي المرجع ${TELEGRAM_BOT_TOKEN} فقط، لا توكنًا حقيقيًا.")
+                           "يجب أن تكون قيمة token في data.json نصًا؛ سيستبدلها المصنع بتوكن المستخدم تلقائيًا.")
                 return False
             if not isinstance(data.get("host"), str) or not data["host"].strip():
                 self._send(int(message["chat"]["id"]), "يجب أن تكون قيمة host نصًا غير فارغ؛ سيستبدلها المصنع برابط Render.")
@@ -541,8 +538,6 @@ class FactoryController:
 
     def _validate_template(self, server_js: str, data_json: str,
                            package_json: str) -> str | None:
-        if "process.env.TELEGRAM_BOT_TOKEN" not in server_js:
-            return "يجب أن يقرأ server.js التوكن من process.env.TELEGRAM_BOT_TOKEN."
         if "data.json" not in server_js.lower():
             return "يجب أن يقرأ server.js الإعدادات من data.json."
         for field in ("token", "id", "host"):
@@ -555,8 +550,8 @@ class FactoryController:
             return "data.json غير صالح؛ أعد رفعه بصيغة JSON صحيحة."
         if not isinstance(data, dict) or not all(key in data for key in ("token", "id", "host")):
             return "يجب أن يحتوي data.json على الحقول token وid وhost."
-        if data.get("token") != TOKEN_ENV_REFERENCE:
-            return "يجب أن تكون قيمة token في data.json هي المرجع ${TELEGRAM_BOT_TOKEN} فقط؛ لا تضع سرًا في القالب."
+        if not isinstance(data.get("token"), str):
+            return "يجب أن تكون قيمة token في data.json نصًا؛ سيستبدلها المصنع بتوكن المستخدم تلقائيًا."
         if not isinstance(data.get("host"), str) or not data["host"].strip():
             return "يجب أن تكون قيمة host نصًا غير فارغ."
         if not isinstance(data.get("id"), (str, int)) or isinstance(data.get("id"), bool):
@@ -571,7 +566,7 @@ class FactoryController:
             r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b",
         )
         if any(re.search(pattern, source) for pattern in credential_patterns):
-            return "يحتوي أحد ملفات القالب على نمط مفتاح أو توكن حقيقي. احذف الأسرار؛ التوكن يُحفظ في Render فقط."
+            return "يحتوي أحد ملفات القالب على نمط مفتاح أو توكن حقيقي. احذف الأسرار؛ التوكن يُحقن تلقائيًا."
         try:
             package = json.loads(package_json)
         except Exception:
@@ -765,7 +760,7 @@ class FactoryController:
             state["stage"] = "admin_server"
             self.sessions[uid] = state
             self._send(chat_id,
-                       "ارفع ملفات القالب بالترتيب: server.js ثم data.json ثم package.json. يجب أن يحتوي data.json على token وid وhost، وأن تكون token مرجع ${TELEGRAM_BOT_TOKEN} فقط؛ لا ترسل توكنًا حقيقيًا ضمن الملفات.")
+                       "ارفع ملفات القالب بالترتيب: server.js ثم data.json ثم package.json. يجب أن يحتوي data.json على الحقول token وid وhost، وسيضع المصنع توكن البوت الجديد داخل data.json تلقائيًا؛ لا ترسل توكنًا حقيقيًا ضمن الملفات.")
             return
         if uid == self.admin_id and data == "admin_render":
             state = state or {"admin": {}}
@@ -806,9 +801,7 @@ class FactoryController:
 
     @staticmethod
     def _public_server_source(source: str) -> str:
-        """Keep child-bot tokens in Render environment variables, never in GitHub."""
-        if "process.env.TELEGRAM_BOT_TOKEN" not in source:
-            raise ValueError("template must use TELEGRAM_BOT_TOKEN environment variable")
+        """Ensure template reads configuration from data.json."""
         if "data.json" not in source.lower():
             raise ValueError("template must load data.json")
         return source
@@ -920,7 +913,7 @@ class FactoryController:
         try:
             public_server = self._public_server_source(str(config["server_js"]))
             public_data = json.loads(str(config["data_json"]))
-            public_data["token"] = TOKEN_ENV_REFERENCE
+            public_data["token"] = token
             public_data["id"] = int(uid)
             public_data["host"] = service_url
             public_data_json = json.dumps(public_data, ensure_ascii=False, indent=2) + "\n"
@@ -1000,6 +993,9 @@ class FactoryController:
                                + (f" السبب: {detail}" if detail else " لم أرسل طلب إنشاء خدمة Render."))
                 return
 
+        public_data_json = ""
+        token = ""
+
         try:
             readme_removed, readme_result = self._remove_default_readme(
                 github_key, repo_owner, repo_actual_name, branch
@@ -1009,7 +1005,6 @@ class FactoryController:
         if not readme_removed:
             detail = self._safe_error_detail(readme_result, secrets_to_hide)
             self.sessions.pop(uid, None)
-            token = ""
             self._progress(chat_id, state,
                            f"رُفعت ملفات القالب الثلاثة إلى {repo_url}، لكن تعذّر حذف README الافتراضي. لم أرسل طلب إنشاء خدمة Render."
                            + (f" السبب: {detail}" if detail else ""))
@@ -1024,7 +1019,6 @@ class FactoryController:
             "branch": branch,
             "autoDeployTrigger": "commit",
             "envVars": [
-                {"key": "TELEGRAM_BOT_TOKEN", "value": token},
                 {"key": "OWNER_ID", "value": owner_id},
             ],
             "serviceDetails": {
@@ -1043,12 +1037,10 @@ class FactoryController:
         except Exception:
             self.sessions[uid] = {"stage": "create_unknown"}
             body["envVars"] = []
-            token = ""
             self._progress(chat_id, state, f"أُنشئ المستودع العام {repo_url}، لكن انقطع الاتصال أثناء طلب Render؛ قد تكون الخدمة أُنشئت. تحقّق من Render قبل إعادة المحاولة.")
             return
         finally:
             body["envVars"] = []
-        token = ""
         if status != 201 or not isinstance(response, dict):
             detail = self._safe_error_detail(response, secrets_to_hide)
             self.sessions.pop(uid, None)
